@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agent Harness &amp; Eval Platform — Build Plan</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#e5e5ea; --accent:#2f5bd3; --ok:#1e8a4c; --warn:#b26a00; --bg:#fbfbfd; }
+  body { font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); max-width: 920px; margin: 40px auto; padding: 0 20px; }
+  h1 { font-size: 28px; margin-bottom: 4px; }
+  h2 { margin-top: 40px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  h3 { margin-bottom: 4px; }
+  .sub { color: var(--muted); margin-top: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #f2f2f7; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  pre { background: #f2f2f7; padding: 12px; border-radius: 8px; overflow-x: auto; }
+  .phase { border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin: 14px 0; background: #fff; }
+  .phase .meta { color: var(--muted); font-size: 13px; }
+  .done { color: var(--ok); font-weight: 600; }
+  .learn { color: var(--accent); font-weight: 600; }
+  .warn { color: var(--warn); font-weight: 600; }
+  .tag { display:inline-block; font-size:12px; padding:1px 8px; border-radius: 10px; background:#eef2fd; color: var(--accent); margin-right:4px; }
+</style>
+</head>
+<body>
+
+<h1>Agent Harness &amp; Evaluation Platform</h1>
+<p class="sub">Build plan · local-only, $0 · deliverable = GitHub repo + <code>docker compose up</code> + demo video</p>
+
+<h2>1. Goal</h2>
+<ul>
+  <li><b>Primary:</b> understand how an agent harness works from the inside by building every layer yourself.</li>
+  <li><b>Portfolio angle:</b> the platform says <i>why</i> an agent failed (wrong tool, bad args, loop, hallucinated success…), not only what it answered.</li>
+  <li><b>Non-goals:</b> multi-tenant auth, cloud hosting, production scale, a polished UI.</li>
+  <li><b>Anti-goal:</b> a LangGraph wrapper with a dashboard on top. If the framework does the interesting work, you learn nothing.</li>
+</ul>
+
+<h2>2. Key decisions (deviations from the pasted plan)</h2>
+<table>
+  <tr><th>Area</th><th>Pasted plan</th><th>This plan</th><th>Why</th></tr>
+  <tr><td>Agent loop</td><td>LangGraph</td><td><b>Hand-written loop first</b>, LangGraph added later as a 2nd runtime behind the same interface</td><td>The loop is the thing you want to understand. Two runtimes behind one interface also give the benchmark something real to compare.</td></tr>
+  <tr><td>Model</td><td>Ollama</td><td>Ollama <b>native on macOS</b> (not in Docker). Main: <code>qwen2.5:7b</code>; compare: <code>llama3.1:8b</code>, <code>qwen2.5:14b</code></td><td>Docker on Mac has no Metal GPU, so Ollama in a container is very slow. Containers reach it at <code>host.docker.internal:11434</code>.</td></tr>
+  <tr><td>Tracing</td><td>OpenTelemetry + Langfuse</td><td><b>Own <code>steps</code> table is the source of truth</b>. Optional OTel export to Jaeger (one light container) in the polish phase</td><td>Self-hosted Langfuse v3 needs Postgres + ClickHouse + Redis + S3. Building the trace and failure view yourself is the differentiator.</td></tr>
+  <tr><td>Job queue</td><td>Redis</td><td><b>Postgres queue</b> (<code>SELECT … FOR UPDATE SKIP LOCKED</code>)</td><td>One less service. Enough for local benchmark parallelism. Redis is an easy swap later if you want it.</td></tr>
+  <tr><td>Tools</td><td>Real GitHub etc.</td><td><b>Deterministic mock tools</b> first (fake GitHub issues, calculator, sandboxed file reader); one real tool optional</td><td>Evals must be reproducible: same input, same tool outputs. No rate limits, no tokens, no cost.</td></tr>
+  <tr><td>Phase order</td><td>Guardrails at phase 6</td><td><b>Guardrails right after persistence</b></td><td>Small local models loop on day one. You need a max-steps limit before you can collect many runs.</td></tr>
+</table>
+
+<h2>3. Architecture</h2>
+<pre>
+ React (Vite)  ──HTTP──▶  FastAPI  ──▶  Engine ──▶ Runtime (own loop | LangGraph)
+   dashboard               │              │            │
+                           │              │            ├──▶ Ollama (host, :11434)
+                           │              │            └──▶ Tool Registry ──▶ mock tools
+                           │              ├──▶ Guardrails (steps, timeout, permissions, approval)
+                           │              └──▶ Recorder ──▶ Postgres (runs, steps)
+                           └──▶ Worker (Postgres queue) ──▶ Benchmarks ──▶ Evaluator ──▶ Failure classifier
+</pre>
+
+<h3>Core interfaces (contract first)</h3>
+<pre>
+class Runtime(Protocol):
+    async def step(self, state: RunState) -&gt; StepResult   # one LLM turn + any tool calls
+
+class Tool(Protocol):
+    name: str; description: str; params_schema: dict     # JSON schema sent to the model
+    permission: Literal["read", "write", "dangerous"]
+    async def invoke(self, args: dict) -&gt; ToolResult      # ok | error, never raises to the loop
+
+class Recorder(Protocol):
+    async def record(self, run_id, step: StepRecord) -&gt; None
+</pre>
+
+<h3>Data model (Postgres)</h3>
+<table>
+  <tr><th>Table</th><th>Key columns</th></tr>
+  <tr><td><code>agent_versions</code></td><td>id, name, runtime, model, system_prompt, tool_names[], config (max_steps, timeout)</td></tr>
+  <tr><td><code>datasets</code> / <code>cases</code></td><td>case: input, expected_tools[], expected_args, expected_output (rule or reference text)</td></tr>
+  <tr><td><code>runs</code></td><td>id, agent_version_id, case_id, status (queued|running|waiting_approval|succeeded|failed|interrupted), started_at, ended_at, tokens_in/out, retries</td></tr>
+  <tr><td><code>steps</code></td><td>run_id, seq, kind (llm|tool|guard), input jsonb, output jsonb, error, latency_ms, tokens</td></tr>
+  <tr><td><code>evaluations</code></td><td>run_id, scorer, score, passed, failure_label, evidence (which step)</td></tr>
+  <tr><td><code>benchmarks</code></td><td>id, dataset_id, agent_version_ids[], status</td></tr>
+</table>
+
+<h2>4. Phases</h2>
+<p>Each phase ends with a check you can run. Don't start the next phase until it passes. Estimates assume evenings/weekends.</p>
+
+<div class="phase">
+  <h3>Phase 0 — Setup</h3>
+  <div class="meta">~1 hour</div>
+  <ol>
+    <li><code>brew install ollama</code> → <code>ollama serve</code> → <code>ollama pull qwen2.5:7b</code></li>
+    <li>Curl <code>/api/chat</code> with one tool defined; confirm the response contains <code>tool_calls</code></li>
+    <li>Repo skeleton: <code>backend/</code> (uv + FastAPI), <code>frontend/</code> (Vite React), <code>docker-compose.yml</code> with Postgres only</li>
+  </ol>
+  <p><span class="done">Done when:</span> a raw curl gets a tool call back from the local model.</p>
+  <p><span class="learn">You learn:</span> what "tool calling" looks like on the wire. It's just JSON in, JSON out.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 1 — Agent runtime (the loop)</h3>
+  <div class="meta">~1 weekend</div>
+  <ul>
+    <li>Plain Python CLI, no DB, no API. Loop: send messages → model replies with text or tool calls → run tools → append results → repeat until final answer.</li>
+    <li>Define <code>RunState</code>, <code>StepResult</code>, <code>Runtime</code>.</li>
+  </ul>
+  <p><span class="done">Done when:</span> <code>python -m harness run "what is 17*23 + 4"</code> prints every step and the right answer, using a calculator tool.</p>
+  <p><span class="learn">You learn:</span> an agent is a while-loop around an LLM call, plus a state you append to.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 2 — Tool registry</h3>
+  <div class="meta">~3–4 evenings</div>
+  <ul>
+    <li>Decorator-based registration that builds the JSON schema from type hints (Pydantic).</li>
+    <li>Validate args against the schema <i>before</i> invoking. A bad arg becomes a recorded <code>ToolResult.error</code>, not a crash.</li>
+    <li>Mock tools: <code>list_issues(repo, label, state)</code> backed by a fixture JSON, <code>get_issue(id)</code>, <code>calculator</code>, <code>read_file</code> (sandboxed dir).</li>
+  </ul>
+  <p><span class="done">Done when:</span> the GitHub-issues task from the brief runs end to end on mock data, and a deliberately bad arg shows up as an error step.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 3 — Execution engine + persistence</h3>
+  <div class="meta">~1 weekend</div>
+  <ul>
+    <li>Postgres + SQLAlchemy + Alembic. Tables: agent_versions, runs, steps.</li>
+    <li>Recorder writes each step <i>as it happens</i> (not at the end), with latency and token counts (Ollama returns <code>prompt_eval_count</code>/<code>eval_count</code>).</li>
+  </ul>
+  <p><span class="done">Done when:</span> after killing the process mid-run, the steps completed so far are in the DB.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 4 — Guardrails</h3>
+  <div class="meta">~3–4 evenings</div>
+  <ul>
+    <li>Max steps, wall-clock timeout (<code>asyncio.timeout</code>), per-tool timeout, retry budget.</li>
+    <li>Tool permissions: an agent version may only call tools in its allow-list.</li>
+    <li>Repeated-call detector: same tool + same args N times = loop, stop the run.</li>
+    <li>Human approval: <code>dangerous</code> tools move the run to <code>waiting_approval</code>.</li>
+  </ul>
+  <p><span class="done">Done when:</span> a prompt that makes the model loop is stopped with <code>failed: max_steps</code> or <code>loop_detected</code>, recorded as a <code>guard</code> step.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 5 — State management: resume</h3>
+  <div class="meta">~3–4 evenings</div>
+  <ul>
+    <li>Rebuild <code>RunState</code> from <code>steps</code> rows, so the DB is the checkpoint.</li>
+    <li>Resume after a crash or an approval. Tool calls carry an idempotency key, so a resumed run doesn't re-run a write that already completed.</li>
+  </ul>
+  <p><span class="done">Done when:</span> kill mid-run → <code>harness resume &lt;run_id&gt;</code> finishes it, with no duplicated tool side effects.</p>
+  <p><span class="learn">You learn:</span> event-sourced state. This is the same idea as LangGraph checkpointers.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 6 — Evaluation engine</h3>
+  <div class="meta">~1 weekend</div>
+  <ul>
+    <li>Dataset format: YAML/JSON cases with <code>input</code>, <code>expected_tools</code>, <code>expected_args</code>, <code>expected_output</code>.</li>
+    <li>Deterministic scorers first: tool selection (precision/recall vs expected), arg correctness, output rule (contains / regex / JSON schema), task completed.</li>
+    <li>LLM-as-judge last, using a different local model than the agent, with a fixed rubric.</li>
+    <li>Write 20–30 cases for the GitHub-issues domain, including traps (no matching issues, ambiguous label, tool returns error).</li>
+  </ul>
+  <p><span class="done">Done when:</span> <code>harness eval --dataset github_v1 --agent qwen7b-v1</code> prints a pass rate and per-scorer scores.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 7 — Failure analysis <span class="tag">differentiator</span></h3>
+  <div class="meta">~1 weekend</div>
+  <ul>
+    <li>Rule-based classifier over the step trace. It outputs a <code>failure_label</code> and the step that caused it:</li>
+  </ul>
+  <table>
+    <tr><th>Label</th><th>Signal in the trace</th></tr>
+    <tr><td>wrong_tool</td><td>called a tool not in expected_tools, or skipped a required one</td></tr>
+    <tr><td>bad_args</td><td>schema validation error, or args differ from expected_args</td></tr>
+    <tr><td>loop</td><td>loop/max_steps guard fired</td></tr>
+    <tr><td>hallucinated_success</td><td>last tool result was an error, but the final answer claims success</td></tr>
+    <tr><td>incomplete</td><td>run ended (timeout/crash) before a final answer</td></tr>
+    <tr><td>wrong_output</td><td>tools correct, final answer fails the output scorer</td></tr>
+  </table>
+  <p><span class="done">Done when:</span> every failed run in an eval has a label pointing at a specific step number.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 8 — API + dashboard</h3>
+  <div class="meta">~1–2 weekends</div>
+  <ul>
+    <li>FastAPI endpoints: agent versions, datasets, start run/eval, get run + steps, approve.</li>
+    <li>React pages: runs list → run detail (step timeline, the failed step highlighted) → eval summary (pass rate, failure-label breakdown).</li>
+    <li>Plain fetch + a table library. No state management library.</li>
+  </ul>
+  <p><span class="done">Done when:</span> you can click a failed run and see which step broke and why.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 9 — Benchmarking + second runtime</h3>
+  <div class="meta">~1 weekend</div>
+  <ul>
+    <li>Benchmark = dataset × N agent versions. Worker pool pulls runs from the Postgres queue, with bounded concurrency (2–3, since Ollama is the bottleneck).</li>
+    <li>Add the LangGraph runtime behind the same <code>Runtime</code> interface.</li>
+    <li>Compare page: pass rate, avg steps, avg latency, tokens, failure-label mix per version.</li>
+  </ul>
+  <p><span class="done">Done when:</span> one table compares qwen7b vs llama8b vs qwen14b vs LangGraph-qwen7b on the same dataset.</p>
+</div>
+
+<div class="phase">
+  <h3>Phase 10 — Polish &amp; portfolio</h3>
+  <div class="meta">~3–4 evenings</div>
+  <ul>
+    <li>Optional: OTel spans (GenAI semantic conventions) exported to a Jaeger container.</li>
+    <li>Full <code>docker compose up</code> (postgres, api, worker, web) plus a README "Ollama on host" step.</li>
+    <li>README: architecture diagram, one failure walkthrough with screenshots, benchmark table. Plus a 2–3 min demo video.</li>
+    <li>Pytest: unit tests for scorers, classifier and guardrails; one integration test using a fake model that replays canned responses.</li>
+  </ul>
+</div>
+
+<h2>5. Total</h2>
+<p>About <b>7–9 weeks</b> part-time. Phases 1–4 (about 3 weeks) give you the core harness. Everything after that is what turns it into a platform.</p>
+
+<h2>6. Risks</h2>
+<ul>
+  <li><span class="warn">Small models are flaky at tool calling.</span> That's useful data, but keep temperature at 0 and fix seeds for reproducible evals.</li>
+  <li><span class="warn">Frontend scope creep.</span> Cap the dashboard at 4 pages.</li>
+  <li><span class="warn">LLM-as-judge on a 7B model is noisy.</span> Treat it as a secondary signal. The deterministic scorers are the headline.</li>
+</ul>
+
+</body>
+</html>
