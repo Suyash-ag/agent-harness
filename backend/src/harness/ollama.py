@@ -1,0 +1,42 @@
+import time
+from dataclasses import dataclass
+
+import httpx
+
+
+@dataclass
+class ChatResponse:
+    message: dict
+    tokens_in: int
+    tokens_out: int
+    latency_ms: int
+
+
+class OllamaClient:
+    def __init__(self, base_url: str, model: str, timeout_s: float = 120.0):
+        self.model = model
+        self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout_s)
+
+    async def chat(self, messages: list[dict], tools: list[dict]) -> ChatResponse:
+        started = time.perf_counter()
+        resp = await self._http.post(
+            "/api/chat",
+            json={
+                "model": self.model,
+                "messages": messages,
+                "tools": tools,
+                "stream": False,
+                "options": {"temperature": 0},
+            },
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        return ChatResponse(
+            message=body["message"],
+            tokens_in=body.get("prompt_eval_count", 0),
+            tokens_out=body.get("eval_count", 0),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
