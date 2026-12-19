@@ -5,27 +5,33 @@ import os
 
 from harness.ollama import OllamaClient
 from harness.runtime import OllamaRuntime, StepResult, new_run, run
+from harness.tools import default_registry
 
 
+# Prints one step: model latency and tokens, each tool call with its result, and the final answer.
 def print_step(step: StepResult) -> None:
     print(
         f"── step {step.number} · llm {step.latency_ms}ms · tokens {step.tokens_in}→{step.tokens_out}"
     )
     for call in step.tool_calls:
-        marker = "←" if call.result.ok else "✗"
         print(f"   → {call.name}({json.dumps(call.arguments)})")
-        print(f"   {marker} {call.result.output}")
+        if call.result.ok:
+            print(f"   ← {call.result.output}")
+        else:
+            print(f"   ✗ [{call.result.error}] {call.result.output}")
     if step.final_answer is not None:
         print(f"   final: {step.final_answer}")
 
 
+# Runs one task end to end against the configured model and prints the totals.
 async def run_task(task: str, max_steps: int) -> None:
     client = OllamaClient(
         base_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
         model=os.environ.get("MODEL", "qwen2.5:7b"),
     )
     try:
-        state = await run(OllamaRuntime(client), new_run(task), max_steps, print_step)
+        runtime = OllamaRuntime(client, default_registry())
+        state = await run(runtime, new_run(task), max_steps, print_step)
     finally:
         await client.aclose()
 
@@ -36,6 +42,7 @@ async def run_task(task: str, max_steps: int) -> None:
     )
 
 
+# CLI entry point: `harness run "<task>" [--max-steps N]`.
 def main() -> None:
     parser = argparse.ArgumentParser(prog="harness")
     commands = parser.add_subparsers(dest="command", required=True)

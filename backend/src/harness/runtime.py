@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from harness.ollama import OllamaClient
-from harness.tools import ToolResult, run_tool, tool_schemas
+from harness.registry import ToolRegistry, ToolResult
 
 SYSTEM_PROMPT = (
     "You are a precise assistant. Use the provided tools whenever they help. "
@@ -11,6 +11,7 @@ SYSTEM_PROMPT = (
 )
 
 
+# One tool call the model asked for, and what came back.
 @dataclass
 class ToolCallRecord:
     name: str
@@ -18,6 +19,7 @@ class ToolCallRecord:
     result: ToolResult
 
 
+# Everything that happened in one turn: model latency, tokens, tool calls, and the answer if it finished.
 @dataclass
 class StepResult:
     number: int
@@ -28,6 +30,7 @@ class StepResult:
     final_answer: str | None
 
 
+# The whole run: the task, the message history sent to the model, status, and every step so far.
 @dataclass
 class RunState:
     task: str
@@ -37,6 +40,7 @@ class RunState:
     final_answer: str | None = None
 
 
+# Starts a run with the system prompt and the user's task as the first two messages.
 def new_run(task: str) -> RunState:
     return RunState(
         task=task,
@@ -47,19 +51,23 @@ def new_run(task: str) -> RunState:
     )
 
 
+# Runs one agent turn against an Ollama model using the tools in a registry.
 class OllamaRuntime:
-    def __init__(self, client: OllamaClient):
+    # Keeps the model client and the tools this agent is allowed to use.
+    def __init__(self, client: OllamaClient, registry: ToolRegistry):
         self._client = client
+        self._registry = registry
 
+    # One turn: ask the model, run any tools it requested, append everything to the history.
     async def step(self, state: RunState) -> StepResult:
-        response = await self._client.chat(state.messages, tool_schemas())
+        response = await self._client.chat(state.messages, self._registry.schemas())
         message = response.message
         state.messages.append(message)
 
         records = []
         for call in message.get("tool_calls") or []:
             name, arguments = call["function"]["name"], call["function"]["arguments"]
-            result = run_tool(name, arguments)
+            result = self._registry.invoke(name, arguments)
             state.messages.append(
                 {"role": "tool", "tool_name": name, "content": result.output}
             )
@@ -77,6 +85,7 @@ class OllamaRuntime:
         )
 
 
+# The agent loop: keep stepping until the model gives a final answer or max_steps is reached.
 async def run(
     runtime: OllamaRuntime,
     state: RunState,

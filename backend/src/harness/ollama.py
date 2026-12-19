@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import httpx
 
 
+# What we keep from one model call: the reply message, token counts and latency.
 @dataclass
 class ChatResponse:
     message: dict
@@ -12,11 +13,14 @@ class ChatResponse:
     latency_ms: int
 
 
+# Thin async client for Ollama's /api/chat endpoint.
 class OllamaClient:
+    # Opens one reusable HTTP connection pool with a hard timeout per request.
     def __init__(self, base_url: str, model: str, timeout_s: float = 120.0):
         self.model = model
         self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout_s)
 
+    # Sends the full conversation plus tool definitions and returns the model's next message.
     async def chat(self, messages: list[dict], tools: list[dict]) -> ChatResponse:
         started = time.perf_counter()
         resp = await self._http.post(
@@ -38,5 +42,6 @@ class OllamaClient:
             latency_ms=int((time.perf_counter() - started) * 1000),
         )
 
+    # Closes the HTTP connection pool.
     async def aclose(self) -> None:
         await self._http.aclose()

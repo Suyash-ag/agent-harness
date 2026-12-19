@@ -1,0 +1,28 @@
+{
+  "acme/web": [
+    {"number": 101, "title": "Login button unresponsive on Safari", "labels": ["bug", "frontend"], "state": "open", "comments": 4,
+     "body": "Clicking Login on Safari 17 does nothing. Console shows 'TypeError: undefined is not a function' in auth.js."},
+    {"number": 102, "title": "Add dark mode", "labels": ["enhancement"], "state": "open", "comments": 12,
+     "body": "Users want a dark theme. Should follow the system preference."},
+    {"number": 103, "title": "Search results show duplicate items", "labels": ["bug", "search"], "state": "open", "comments": 2,
+     "body": "Searching 'invoice' returns the same document twice when it belongs to two folders."},
+    {"number": 104, "title": "Crash when uploading files over 2GB", "labels": ["bug", "critical"], "state": "open", "comments": 7,
+     "body": "Upload of a 2.3GB file crashes the tab. Likely reading the whole file into memory."},
+    {"number": 105, "title": "Typo on pricing page", "labels": ["bug"], "state": "closed", "comments": 1,
+     "body": "'Anual' should be 'Annual'. Fixed in #110."},
+    {"number": 106, "title": "Improve onboarding copy", "labels": ["docs"], "state": "open", "comments": 0,
+     "body": "Step 2 of onboarding is confusing."},
+    {"number": 107, "title": "Date picker shows wrong timezone", "labels": ["bug", "frontend"], "state": "open", "comments": 3,
+     "body": "Dates selected in IST are saved as the previous day in UTC."},
+    {"number": 108, "title": "Slow dashboard load", "labels": ["performance"], "state": "open", "comments": 5,
+     "body": "Dashboard takes 8s to load for accounts with 10k+ items."}
+  ],
+  "acme/api": [
+    {"number": 201, "title": "500 on /orders when cart is empty", "labels": ["bug"], "state": "open", "comments": 2,
+     "body": "POST /orders with an empty cart returns 500 instead of 400."},
+    {"number": 202, "title": "Rate limit headers missing", "labels": ["enhancement"], "state": "open", "comments": 1,
+     "body": "Responses should include X-RateLimit-Remaining."},
+    {"number": 203, "title": "Token refresh race condition", "labels": ["bug", "auth"], "state": "closed", "comments": 9,
+     "body": "Two parallel refreshes invalidate each other. Fixed by adding a lock."}
+  ]
+}
