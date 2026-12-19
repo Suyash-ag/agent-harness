@@ -12,6 +12,11 @@ Run agents, record every step, score them against datasets, and explain why they
 ```
 cp .env.example .env
 docker compose up -d
+cd backend
+uv run alembic upgrade head
+uv run harness run "what is 17*23 + 4"
 ```
 
-Plan: [docs/plan.html](docs/plan.html)
+Every run and step is saved in Postgres (`runs`, `steps` tables).
+
+Plan: [docs/plan.html](docs/plan.html) · Architecture: [docs/architecture.html](docs/architecture.html)

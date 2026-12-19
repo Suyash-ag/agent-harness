@@ -3,8 +3,10 @@ import asyncio
 import json
 import os
 
+from harness.db import make_sessions
 from harness.ollama import OllamaClient
-from harness.runtime import OllamaRuntime, StepResult, new_run, run
+from harness.recorder import RunRecorder, ensure_agent_version
+from harness.runtime import SYSTEM_PROMPT, OllamaRuntime, StepResult, new_run, run
 from harness.tools import default_registry
 
 
@@ -23,17 +25,36 @@ def print_step(step: StepResult) -> None:
         print(f"   final: {step.final_answer}")
 
 
-# Runs one task end to end against the configured model and prints the totals.
+# Runs one task end to end, recording every step to Postgres, and prints the totals.
 async def run_task(task: str, max_steps: int) -> None:
+    model = os.environ.get("MODEL", "qwen2.5:7b")
+    registry = default_registry()
     client = OllamaClient(
-        base_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
-        model=os.environ.get("MODEL", "qwen2.5:7b"),
+        base_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"), model=model
     )
+    engine, sessions = make_sessions()
     try:
-        runtime = OllamaRuntime(client, default_registry())
-        state = await run(runtime, new_run(task), max_steps, print_step)
+        version_id = await ensure_agent_version(
+            sessions, model, SYSTEM_PROMPT, registry.schemas()
+        )
+        recorder = await RunRecorder.start(sessions, version_id, task, max_steps)
+        print(f"run {recorder.run_id}")
+
+        # Prints the step, then commits it so it survives a crash.
+        async def on_step(step: StepResult) -> None:
+            print_step(step)
+            await recorder.record_step(step)
+
+        state = new_run(task)
+        try:
+            await run(OllamaRuntime(client, registry), state, max_steps, on_step)
+        except Exception as exc:
+            await recorder.finish(state, error=f"{type(exc).__name__}: {exc}")
+            raise
+        await recorder.finish(state)
     finally:
         await client.aclose()
+        await engine.dispose()
 
     tokens = sum(s.tokens_in + s.tokens_out for s in state.steps)
     latency = sum(s.latency_ms for s in state.steps)

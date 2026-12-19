@@ -1,4 +1,5 @@
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -11,18 +12,20 @@ SYSTEM_PROMPT = (
 )
 
 
-# One tool call the model asked for, and what came back.
+# One tool call the model asked for, what came back, and how long the tool took.
 @dataclass
 class ToolCallRecord:
     name: str
     arguments: dict
     result: ToolResult
+    latency_ms: int
 
 
-# Everything that happened in one turn: model latency, tokens, tool calls, and the answer if it finished.
+# Everything that happened in one turn: the model's raw reply, latency, tokens, tool calls, and the answer if it finished.
 @dataclass
 class StepResult:
     number: int
+    assistant_message: dict
     latency_ms: int
     tokens_in: int
     tokens_out: int
@@ -67,16 +70,21 @@ class OllamaRuntime:
         records = []
         for call in message.get("tool_calls") or []:
             name, arguments = call["function"]["name"], call["function"]["arguments"]
+            started = time.perf_counter()
             result = self._registry.invoke(name, arguments)
+            tool_ms = int((time.perf_counter() - started) * 1000)
             state.messages.append(
                 {"role": "tool", "tool_name": name, "content": result.output}
             )
             records.append(
-                ToolCallRecord(name=name, arguments=arguments, result=result)
+                ToolCallRecord(
+                    name=name, arguments=arguments, result=result, latency_ms=tool_ms
+                )
             )
 
         return StepResult(
             number=len(state.steps) + 1,
+            assistant_message=message,
             latency_ms=response.latency_ms,
             tokens_in=response.tokens_in,
             tokens_out=response.tokens_out,
@@ -90,12 +98,12 @@ async def run(
     runtime: OllamaRuntime,
     state: RunState,
     max_steps: int,
-    on_step: Callable[[StepResult], None],
+    on_step: Callable[[StepResult], Awaitable[None]],
 ) -> RunState:
     while len(state.steps) < max_steps:
         result = await runtime.step(state)
         state.steps.append(result)
-        on_step(result)
+        await on_step(result)
         if result.final_answer is not None:
             state.final_answer = result.final_answer
             state.status = "succeeded"
