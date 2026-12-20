@@ -1,7 +1,10 @@
+import asyncio
+
 import pytest
 from pydantic import ValidationError
 
-from harness.evals import Case, OutputRule, load_dataset, score_case
+from harness.evals import Case, OutputRule, judge_answer, load_dataset, score_case
+from harness.ollama import ChatResponse
 from harness.runtime import RunState, StepResult
 
 
@@ -112,3 +115,41 @@ def test_regex_rule_ignores_case():
 def test_shipped_dataset_is_valid():
     cases = load_dataset("github_v1")
     assert len(cases) >= 20
+
+
+class FakeJudge:
+    def __init__(self, content):
+        self.content = content
+        self.sent = None
+
+    async def chat(self, messages, tools, output_schema=None):
+        self.sent = messages
+        return ChatResponse({"role": "assistant", "content": self.content}, 1, 1, 1)
+
+
+def test_judge_sees_tool_results_and_returns_its_verdict():
+    state = state_with([], "There are 8 open issues.")
+    state.messages = [
+        {"role": "tool", "tool_name": "list_issues", "content": "[9 issues]"}
+    ]
+    judge = FakeJudge('{"reason": "tool shows 9", "verdict": "fail"}')
+    score = asyncio.run(judge_answer(judge, OPEN_BUGS, state))
+    assert (score.scorer, score.passed, score.detail) == (
+        "judge",
+        False,
+        "tool shows 9",
+    )
+    assert "list_issues: [9 issues]" in judge.sent[1]["content"]
+
+
+def test_judge_skips_runs_meant_to_stop_for_approval():
+    case = Case(id="c", input="close 106", expected_status="waiting_approval")
+    state = state_with([], None, status="waiting_approval")
+    assert asyncio.run(judge_answer(FakeJudge("{}"), case, state)) is None
+
+
+def test_judge_disagreement_does_not_fail_a_case():
+    from harness.evals import Score, case_passed
+
+    assert case_passed([Score("output", True, ""), Score("judge", False, "")])
+    assert not case_passed([Score("output", False, ""), Score("judge", True, "")])

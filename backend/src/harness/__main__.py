@@ -6,7 +6,14 @@ import time
 import uuid
 
 from harness.db import make_sessions
-from harness.evals import Case, Score, load_dataset, score_case
+from harness.evals import (
+    Case,
+    Score,
+    case_passed,
+    judge_answer,
+    load_dataset,
+    score_case,
+)
 from harness.ollama import OllamaClient
 from harness.recorder import (
     CannotResume,
@@ -57,6 +64,7 @@ class PrintingJournal:
 
 DEFAULT_MODEL = os.environ.get("MODEL", "qwen2.5:7b")
 EVAL_MAX_STEPS = 10
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 
 
 # Builds the model client and registry, and the agent_versions id for this exact config.
@@ -64,9 +72,7 @@ async def _agent(
     sessions, model: str = DEFAULT_MODEL
 ) -> tuple[OllamaClient, OllamaRuntime, int]:
     registry = default_registry()
-    client = OllamaClient(
-        base_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"), model=model
-    )
+    client = OllamaClient(base_url=OLLAMA_URL, model=model)
     version_id = await ensure_agent_version(
         sessions, model, SYSTEM_PROMPT, registry.schemas()
     )
@@ -174,7 +180,12 @@ async def resume_task(run_id: uuid.UUID, approve: bool, timeout_s: float) -> Non
 
 # Runs one eval case as a normal recorded run and scores it; a crash scores as a failed run.
 async def _eval_case(
-    engine, sessions, runtime: OllamaRuntime, version_id: int, case: Case
+    engine,
+    sessions,
+    runtime: OllamaRuntime,
+    version_id: int,
+    case: Case,
+    judge: OllamaClient | None,
 ) -> tuple[RunState, list[Score], uuid.UUID, float]:
     recorder = await RunRecorder.start(
         sessions, version_id, case.input, max_steps=EVAL_MAX_STEPS
@@ -186,45 +197,65 @@ async def _eval_case(
             await _execute(runtime, recorder, state, EVAL_MAX_STEPS, 120, recorder)
     except Exception as exc:  # noqa: BLE001 - one broken case must not stop the eval
         print(f"   error in {case.id}: {type(exc).__name__}: {exc}")
-    return (
-        state,
-        score_case(case, state),
-        recorder.run_id,
-        time.perf_counter() - started,
-    )
+    seconds = time.perf_counter() - started
+    scores = score_case(case, state)
+    if judge:
+        try:
+            verdict = await judge_answer(judge, case, state)
+        except Exception as exc:  # noqa: BLE001 - a judge failure must not count against the agent
+            print(f"   judge error in {case.id}: {type(exc).__name__}: {exc}")
+        else:
+            scores += [verdict] if verdict else []
+    return state, scores, recorder.run_id, seconds
 
 
 # Prints pass rate, then each scorer's pass rate over the cases it applies to, plus mean tool precision/recall.
 def _print_summary(results: list[list[Score]], tokens: int, seconds: float) -> None:
-    passed = sum(all(s.passed for s in scores) for scores in results)
+    passed = sum(case_passed(scores) for scores in results)
     print(f"\npass rate  {passed}/{len(results)}  ({passed / len(results):.0%})")
-    for name in ("status", "tools", "args", "output"):
+    for name in ("status", "tools", "args", "output", "judge"):
         scores = [s for case in results for s in case if s.scorer == name]
         if not scores:
             continue
         line = f"  {name:<8} {sum(s.passed for s in scores)}/{len(scores)}"
+        if name == "judge":
+            line += "   (advisory, not in pass rate)"
         if name == "tools":
             p = sum(s.metrics["precision"] for s in scores) / len(scores)
             r = sum(s.metrics["recall"] for s in scores) / len(scores)
             line += f"   precision {p:.2f}  recall {r:.2f}"
         print(line)
+    pairs = [
+        (by["output"].passed, by["judge"].passed)
+        for by in ({s.scorer: s for s in case} for case in results)
+        if "output" in by and "judge" in by
+    ]
+    if pairs:
+        agree = sum(o == j for o, j in pairs)
+        print(f"  judge agrees with output rules on {agree}/{len(pairs)} cases")
     print(f"  tokens {tokens}  time {seconds:.0f}s")
 
 
 # Runs every case of a dataset against one model, prints a line per case and the scores.
-async def eval_dataset(dataset: str, model: str, only: list[str] | None) -> None:
+async def eval_dataset(
+    dataset: str, model: str, only: list[str] | None, judge_model: str | None
+) -> None:
     cases = [c for c in load_dataset(dataset) if not only or c.id in only]
     engine, sessions = make_sessions()
-    client = None
+    client = judge = None
     try:
         client, runtime, version_id = await _agent(sessions, model)
-        print(f"eval {dataset} · {model} · {len(cases)} cases\n")
+        if judge_model:
+            judge = OllamaClient(base_url=OLLAMA_URL, model=judge_model)
+        print(
+            f"eval {dataset} · {model} · judge {judge_model or 'off'} · {len(cases)} cases\n"
+        )
         results, tokens, total = [], 0, 0.0
         for case in cases:
             state, scores, run_id, seconds = await _eval_case(
-                engine, sessions, runtime, version_id, case
+                engine, sessions, runtime, version_id, case, judge
             )
-            ok = all(s.passed for s in scores)
+            ok = case_passed(scores)
             used = sum(s.tokens_in + s.tokens_out for s in state.steps)
             tokens, total = tokens + used, total + seconds
             print(
@@ -236,8 +267,9 @@ async def eval_dataset(dataset: str, model: str, only: list[str] | None) -> None
             results.append(scores)
         _print_summary(results, tokens, total)
     finally:
-        if client:
-            await client.aclose()
+        for c in (client, judge):
+            if c:
+                await c.aclose()
         await engine.dispose()
 
 
@@ -261,12 +293,15 @@ def main() -> None:
     eval_cmd.add_argument(
         "--case", action="append", help="run only this case id (repeatable)"
     )
+    eval_cmd.add_argument(
+        "--judge", metavar="MODEL", help="also grade answers with this local model"
+    )
     args = parser.parse_args()
     try:
         if args.command == "run":
             asyncio.run(run_task(args.task, args.max_steps, args.timeout))
         elif args.command == "eval":
-            asyncio.run(eval_dataset(args.dataset, args.model, args.case))
+            asyncio.run(eval_dataset(args.dataset, args.model, args.case, args.judge))
         else:
             asyncio.run(resume_task(args.run_id, args.approve, args.timeout))
     except CannotResume as exc:

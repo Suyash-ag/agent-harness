@@ -21,18 +21,21 @@ class OllamaClient:
         self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout_s)
 
     # Sends the full conversation plus tool definitions and returns the model's next message.
-    async def chat(self, messages: list[dict], tools: list[dict]) -> ChatResponse:
+    # A JSON schema in output_schema forces the reply's content to be JSON matching it.
+    async def chat(
+        self, messages: list[dict], tools: list[dict], output_schema: dict | None = None
+    ) -> ChatResponse:
         started = time.perf_counter()
-        resp = await self._http.post(
-            "/api/chat",
-            json={
-                "model": self.model,
-                "messages": messages,
-                "tools": tools,
-                "stream": False,
-                "options": {"temperature": 0},
-            },
-        )
+        request = {
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+        if output_schema:
+            request["format"] = output_schema
+        resp = await self._http.post("/api/chat", json=request)
         resp.raise_for_status()
         body = resp.json()
         return ChatResponse(

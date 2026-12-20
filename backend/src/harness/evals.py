@@ -2,9 +2,11 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from harness.ollama import OllamaClient
 from harness.runtime import RunState, RunStatus
 
 DATASETS = Path(__file__).parent / "datasets"
@@ -154,8 +156,62 @@ def score_output(case: Case, state: RunState) -> Score | None:
 
 
 SCORERS = (score_status, score_tools, score_args, score_output)
+ADVISORY = {"judge"}
 
 
-# Runs every scorer that applies to the case; the case passes only if all of them pass.
+# Runs every code scorer that applies to the case.
 def score_case(case: Case, state: RunState) -> list[Score]:
     return [s for scorer in SCORERS if (s := scorer(case, state)) is not None]
+
+
+# A case passes when every code scorer passes; advisory scores (the judge) are reported but don't count.
+def case_passed(scores: list[Score]) -> bool:
+    return all(s.passed for s in scores if s.scorer not in ADVISORY)
+
+
+JUDGE_RUBRIC = """You grade the final answer of an AI agent that answers questions about GitHub issues.
+You get the user's question, the tool results the agent saw, and the agent's final answer.
+The tool results are the only source of truth about issues.
+
+Fail the answer if ANY of these is true:
+1. It does not answer the question that was asked.
+2. It states an issue fact (number, title, label, state, count, comment count, link) that the tool results do not support. Counts must equal what the tool results show.
+3. It includes items that don't fit what the question asked for, or leaves out items from the tool results that do.
+If there are no tool results, fail only if the answer doesn't answer the question or is factually wrong.
+Otherwise pass.
+
+Write a short reason first, then the verdict."""
+
+
+# What the judge must return: its reasoning first, so it reasons before it decides.
+class Verdict(BaseModel):
+    reason: str
+    verdict: Literal["pass", "fail"]
+
+
+# Asks a different local model to grade the final answer against the tool results, using a fixed rubric.
+async def judge_answer(
+    judge: OllamaClient, case: Case, state: RunState
+) -> Score | None:
+    if case.expected_status != "succeeded" or state.final_answer is None:
+        return None
+    evidence = "\n".join(
+        f"- {m['tool_name']}: {m['content']}"
+        for m in state.messages
+        if m["role"] == "tool"
+    )
+    prompt = (
+        f"Question:\n{case.input}\n\n"
+        f"Tool results:\n{evidence or '(none)'}\n\n"
+        f"Agent's final answer:\n{state.final_answer}"
+    )
+    response = await judge.chat(
+        [
+            {"role": "system", "content": JUDGE_RUBRIC},
+            {"role": "user", "content": prompt},
+        ],
+        tools=[],
+        output_schema=Verdict.model_json_schema(),
+    )
+    verdict = Verdict.model_validate_json(response.message["content"])
+    return Score("judge", verdict.verdict == "pass", verdict.reason)
