@@ -73,7 +73,8 @@ class Run(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-# One event inside a run, in order: a model call (llm), a tool call (tool), or a guard stopping the run (guard).
+# One event inside a run, in order: a model call (llm), a tool call (tool), or a guard event (guard).
+# A tool row with output NULL was started but never finished: the process died while the tool ran.
 class Step(Base):
     __tablename__ = "steps"
     __table_args__ = (
@@ -86,7 +87,7 @@ class Step(Base):
     seq: Mapped[int]
     kind: Mapped[str] = mapped_column(String(10))
     input: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
-    output: Mapped[dict] = mapped_column(JSONB)
+    output: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     error_kind: Mapped[str | None] = mapped_column(String(30))
     latency_ms: Mapped[int]
     tokens_in: Mapped[int | None]
