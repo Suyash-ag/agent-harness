@@ -19,7 +19,9 @@ from harness.failures import Failure, classify
 from harness.ollama import OllamaClient
 from harness.recorder import (
     CannotResume,
+    EvalRecorder,
     RunRecorder,
+    approved_since_pause,
     ensure_agent_version,
     load_run,
     run_lock,
@@ -167,12 +169,19 @@ async def resume_task(run_id: uuid.UUID, approve: bool, timeout_s: float) -> Non
                 f"resume {run_id}: {len(state.steps)} steps and {done} tool calls rebuilt, "
                 f"{len(pending.calls) if pending else 0} pending"
             )
+            already_approved = await approved_since_pause(sessions, run_id)
             recorder = await RunRecorder.reopen(sessions, run_id)
-            if approve and pending:
+            if approve and pending and not already_approved:
                 names = ", ".join(c["function"]["name"] for _, c in pending.calls)
                 await recorder.record_guard("approved", f"human approved: {names}")
             await _drive(
-                runtime, recorder, state, row.max_steps, timeout_s, pending, approve
+                runtime,
+                recorder,
+                state,
+                row.max_steps,
+                timeout_s,
+                pending,
+                approve or already_approved,
             )
     finally:
         if client:
@@ -255,8 +264,12 @@ async def eval_dataset(
         if judge_model:
             judge = OllamaClient(base_url=OLLAMA_URL, model=judge_model)
         print(
-            f"eval {dataset} · {model} · judge {judge_model or 'off'} · {len(cases)} cases\n"
+            f"eval {dataset} · {model} · judge {judge_model or 'off'} · {len(cases)} cases"
         )
+        recorder = await EvalRecorder.start(
+            sessions, dataset, version_id, len(cases), judge_model
+        )
+        print(f"eval id {recorder.eval_id}\n")
         results, failures, tokens, total = [], [], 0, 0.0
         for case in cases:
             state, scores, run_id, seconds = await _eval_case(
@@ -271,12 +284,15 @@ async def eval_dataset(
             for s in scores:
                 if not s.passed:
                     print(f"     {s.scorer}: {s.detail}")
-            if failure := classify(case, state, scores):
+            failure = classify(case, state, scores)
+            if failure:
                 print(
                     f"     → {failure.label} at step {failure.step}: {failure.detail}"
                 )
                 failures.append(failure)
+            await recorder.record_case(case.id, run_id, ok, scores, failure)
             results.append(scores)
+        await recorder.finish(sum(case_passed(s) for s in results))
         _print_summary(results, failures, tokens, total)
     finally:
         for c in (client, judge):

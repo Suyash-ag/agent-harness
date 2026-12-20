@@ -8,6 +8,8 @@ from harness.ollama import ChatResponse
 from harness.recorder import (
     CannotResume,
     RunRecorder,
+    approve_run,
+    approved_since_pause,
     ensure_agent_version,
     load_run,
     run_lock,
@@ -247,3 +249,64 @@ def test_second_process_cannot_drive_a_locked_run():
             await other.dispose()
 
     asyncio.run(scenario())
+
+
+def test_dashboard_approval_is_recorded_once_and_lets_resume_run_the_call():
+    async def scenario():
+        engine, sessions = make_sessions()
+        version_id = await ensure_agent_version(
+            sessions, "test-model", SYSTEM_PROMPT, REGISTRY.schemas()
+        )
+        recorder = await RunRecorder.start(sessions, version_id, "task", max_steps=10)
+        try:
+            paused = new_run("task")
+            await run(
+                OllamaRuntime(
+                    ScriptedModel([call("delete_repo", repo="acme/old")]), REGISTRY
+                ),
+                paused,
+                10,
+                5,
+                recorder,
+            )
+            await recorder.record_stop(paused.stop)
+            await recorder.finish(paused)
+            approved_before = await approved_since_pause(sessions, recorder.run_id)
+            await approve_run(engine, sessions, recorder.run_id)
+            await approve_run(engine, sessions, recorder.run_id)
+
+            _, state, pending = await load_run(sessions, recorder.run_id)
+            approved = await approved_since_pause(sessions, recorder.run_id)
+            again = await RunRecorder.reopen(sessions, recorder.run_id)
+            await run(
+                OllamaRuntime(ScriptedModel([answer("deleted")]), REGISTRY),
+                state,
+                10,
+                5,
+                again,
+                pending,
+                approved,
+            )
+            await again.finish(state)
+            with pytest.raises(CannotResume, match="succeeded"):
+                await approve_run(engine, sessions, recorder.run_id)
+            async with sessions() as session:
+                rows = (
+                    await session.scalars(
+                        select(Step)
+                        .where(Step.run_id == recorder.run_id)
+                        .order_by(Step.seq)
+                    )
+                ).all()
+            return approved_before, approved, state, rows
+        finally:
+            async with sessions.begin() as session:
+                await session.execute(delete(Run).where(Run.id == recorder.run_id))
+            await engine.dispose()
+
+    approved_before, approved, state, rows = asyncio.run(scenario())
+    assert (approved_before, approved) == (False, True)
+    assert state.status == "succeeded"
+    assert EFFECTS == ["delete:acme/old"]
+    guards = [r.output["guard"] for r in rows if r.kind == "guard"]
+    assert guards == ["needs_approval", "approved"]

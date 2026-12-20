@@ -3,12 +3,15 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from harness.db import AgentVersion, Run, Step
+from harness.db import AgentVersion, Eval, EvalResult, Run, Step
+from harness.evals import Score
+from harness.failures import Failure
 from harness.guards import GuardStop
 from harness.registry import ToolResult
 from harness.runtime import Pending, RunState, StepResult, ToolCallRecord
@@ -99,6 +102,19 @@ class RunRecorder:
                 )
             )
         return cls(sessions, run_id, seq, llm_seq)
+
+    # A recorder that appends rows after the run's last one, without changing its status.
+    @classmethod
+    async def reopen_for_append(
+        cls, sessions: async_sessionmaker, run_id: uuid.UUID
+    ) -> "RunRecorder":
+        async with sessions() as session:
+            seq = await session.scalar(
+                select(func.coalesce(func.max(Step.seq), 0)).where(
+                    Step.run_id == run_id
+                )
+            )
+        return cls(sessions, run_id, seq)
 
     # Commits the model's reply as an llm row, before any of its tool calls run.
     async def model_replied(self, step: StepResult) -> None:
@@ -280,4 +296,91 @@ async def run_lock(engine: AsyncEngine, run_id: uuid.UUID) -> AsyncIterator[None
         finally:
             await conn.execute(
                 text("SELECT pg_advisory_unlock(hashtextextended(:id, 0))"), key
+            )
+
+
+# True when the run's newest row is a human approval, so the pause it was waiting on is already approved.
+async def approved_since_pause(sessions: async_sessionmaker, run_id: uuid.UUID) -> bool:
+    async with sessions() as session:
+        last = await session.scalar(
+            select(Step).where(Step.run_id == run_id).order_by(Step.seq.desc()).limit(1)
+        )
+    return (
+        last is not None and last.kind == "guard" and last.output["guard"] == "approved"
+    )
+
+
+# Records a human approval for a run paused at waiting_approval; the next resume runs the calls it waits on.
+async def approve_run(
+    engine: AsyncEngine, sessions: async_sessionmaker, run_id: uuid.UUID
+) -> None:
+    async with run_lock(engine, run_id):
+        async with sessions() as session:
+            run = await session.get(Run, run_id)
+        if run is None:
+            raise LookupError(f"no run {run_id}")
+        if run.status != "waiting_approval":
+            raise CannotResume(f"run is {run.status}, not waiting_approval")
+        if await approved_since_pause(sessions, run_id):
+            return
+        recorder = await RunRecorder.reopen_for_append(sessions, run_id)
+        await recorder.record_guard("approved", "human approved from the dashboard")
+
+
+# Writes one eval to Postgres: the evals row first, then each case's result as soon as it is scored.
+class EvalRecorder:
+    # Binds the recorder to one evals row.
+    def __init__(self, sessions: async_sessionmaker, eval_id: uuid.UUID):
+        self._sessions = sessions
+        self.eval_id = eval_id
+
+    # Inserts the evals row with passed NULL (not finished) and returns a recorder for it.
+    @classmethod
+    async def start(
+        cls,
+        sessions: async_sessionmaker,
+        dataset: str,
+        agent_version_id: int,
+        case_count: int,
+        judge_model: str | None,
+    ) -> "EvalRecorder":
+        row = Eval(
+            dataset=dataset,
+            agent_version_id=agent_version_id,
+            case_count=case_count,
+            judge_model=judge_model,
+        )
+        async with sessions.begin() as session:
+            session.add(row)
+        return cls(sessions, row.id)
+
+    # Commits one case: its run, every score, and the failure label when it failed.
+    async def record_case(
+        self,
+        case_id: str,
+        run_id: uuid.UUID,
+        passed: bool,
+        scores: list[Score],
+        failure: Failure | None,
+    ) -> None:
+        row = EvalResult(
+            eval_id=self.eval_id,
+            case_id=case_id,
+            run_id=run_id,
+            passed=passed,
+            scores=[asdict(s) for s in scores],
+            failure_label=failure.label if failure else None,
+            failure_step=failure.step if failure else None,
+            failure_detail=failure.detail if failure else None,
+        )
+        async with self._sessions.begin() as session:
+            session.add(row)
+
+    # Stores the pass count and end time, which marks the eval finished.
+    async def finish(self, passed: int) -> None:
+        async with self._sessions.begin() as session:
+            await session.execute(
+                update(Eval)
+                .where(Eval.id == self.eval_id)
+                .values(passed=passed, finished_at=func.now())
             )

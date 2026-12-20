@@ -2,9 +2,12 @@ import asyncio
 
 import pytest
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 
-from harness.db import Run, Step, make_sessions
-from harness.recorder import RunRecorder, ensure_agent_version
+from harness.db import Eval, EvalResult, Run, Step, make_sessions
+from harness.evals import Score
+from harness.failures import Failure
+from harness.recorder import EvalRecorder, RunRecorder, ensure_agent_version
 from harness.registry import ToolResult
 from harness.runtime import StepResult, ToolCallRecord, new_run
 
@@ -118,3 +121,54 @@ def test_same_config_reuses_agent_version():
 
     a, b, c = asyncio.run(twice())
     assert a == b != c
+
+
+def test_eval_results_are_saved_with_their_failure_label():
+    async def record():
+        engine, sessions = make_sessions()
+        try:
+            version_id = await ensure_agent_version(sessions, "test-model", "p", [])
+            run = await RunRecorder.start(sessions, version_id, "task", max_steps=3)
+            evals = await EvalRecorder.start(sessions, "ds", version_id, 2, None)
+            await evals.record_case(
+                "ok", run.run_id, True, [Score("status", True, "succeeded")], None
+            )
+            await evals.record_case(
+                "bad",
+                run.run_id,
+                False,
+                [Score("output", False, "said 8")],
+                Failure("wrong_output", 2, "said 8"),
+            )
+            unlabelled_failure = None
+            try:
+                await evals.record_case("no-label", run.run_id, False, [], None)
+            except IntegrityError as exc:
+                unlabelled_failure = exc
+            await evals.finish(passed=1)
+            async with sessions() as session:
+                saved = await session.get(Eval, evals.eval_id)
+                rows = (
+                    await session.scalars(
+                        select(EvalResult)
+                        .where(EvalResult.eval_id == evals.eval_id)
+                        .order_by(EvalResult.case_id)
+                    )
+                ).all()
+            async with sessions.begin() as session:
+                await session.execute(delete(Eval).where(Eval.id == evals.eval_id))
+                await session.execute(delete(Run).where(Run.id == run.run_id))
+            return saved, rows, unlabelled_failure
+        finally:
+            await engine.dispose()
+
+    saved, rows, unlabelled_failure = asyncio.run(record())
+    assert saved.passed == 1 and saved.finished_at is not None
+    assert [(r.case_id, r.passed, r.failure_label, r.failure_step) for r in rows] == [
+        ("bad", False, "wrong_output", 2),
+        ("ok", True, None, None),
+    ]
+    assert rows[0].scores == [
+        {"scorer": "output", "passed": False, "detail": "said 8", "metrics": {}}
+    ]
+    assert "eval_results_failed_has_label" in str(unlabelled_failure)
