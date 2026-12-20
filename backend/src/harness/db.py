@@ -54,7 +54,8 @@ class Run(Base):
     __tablename__ = "runs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('running', 'succeeded', 'max_steps', 'failed')",
+            "status IN ('running', 'succeeded', 'max_steps', 'failed', "
+            "'loop_detected', 'timeout', 'waiting_approval')",
             name="runs_status_valid",
         ),
     )
@@ -72,12 +73,12 @@ class Run(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-# One event inside a run, in order: a model call (kind=llm) or a tool call (kind=tool).
+# One event inside a run, in order: a model call (llm), a tool call (tool), or a guard stopping the run (guard).
 class Step(Base):
     __tablename__ = "steps"
     __table_args__ = (
         UniqueConstraint("run_id", "seq", name="steps_run_seq_unique"),
-        CheckConstraint("kind IN ('llm', 'tool')", name="steps_kind_valid"),
+        CheckConstraint("kind IN ('llm', 'tool', 'guard')", name="steps_kind_valid"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
