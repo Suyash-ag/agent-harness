@@ -2,9 +2,11 @@ import argparse
 import asyncio
 import json
 import os
+import time
 import uuid
 
 from harness.db import make_sessions
+from harness.evals import Case, Score, load_dataset, score_case
 from harness.ollama import OllamaClient
 from harness.recorder import (
     CannotResume,
@@ -53,9 +55,14 @@ class PrintingJournal:
         await self._recorder.tool_finished(record)
 
 
-# Builds the model client and registry from env, and the agent_versions id for this exact config.
-async def _agent(sessions) -> tuple[OllamaClient, OllamaRuntime, int]:
-    model = os.environ.get("MODEL", "qwen2.5:7b")
+DEFAULT_MODEL = os.environ.get("MODEL", "qwen2.5:7b")
+EVAL_MAX_STEPS = 10
+
+
+# Builds the model client and registry, and the agent_versions id for this exact config.
+async def _agent(
+    sessions, model: str = DEFAULT_MODEL
+) -> tuple[OllamaClient, OllamaRuntime, int]:
     registry = default_registry()
     client = OllamaClient(
         base_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"), model=model
@@ -66,7 +73,28 @@ async def _agent(sessions) -> tuple[OllamaClient, OllamaRuntime, int]:
     return client, OllamaRuntime(client, registry), version_id
 
 
-# Drives the loop to an end, records how it ended, and prints the totals.
+# Runs the loop to an end and records how it ended: guard row if a guard stopped it, then the final status.
+async def _execute(
+    runtime: OllamaRuntime,
+    recorder: RunRecorder,
+    state: RunState,
+    max_steps: int,
+    timeout_s: float,
+    journal,
+    pending: Pending | None = None,
+    approved: bool = False,
+) -> None:
+    try:
+        await run(runtime, state, max_steps, timeout_s, journal, pending, approved)
+    except Exception as exc:
+        await recorder.finish(state, error=f"{type(exc).__name__}: {exc}")
+        raise
+    if state.stop:
+        await recorder.record_stop(state.stop)
+    await recorder.finish(state)
+
+
+# Executes the run while printing every event, then prints how it ended and the totals.
 async def _drive(
     runtime: OllamaRuntime,
     recorder: RunRecorder,
@@ -76,25 +104,20 @@ async def _drive(
     pending: Pending | None = None,
     approved: bool = False,
 ) -> None:
-    try:
-        await run(
-            runtime,
-            state,
-            max_steps,
-            timeout_s,
-            PrintingJournal(recorder),
-            pending,
-            approved,
-        )
-    except Exception as exc:
-        await recorder.finish(state, error=f"{type(exc).__name__}: {exc}")
-        raise
+    await _execute(
+        runtime,
+        recorder,
+        state,
+        max_steps,
+        timeout_s,
+        PrintingJournal(recorder),
+        pending,
+        approved,
+    )
     if state.final_answer is not None:
         print(f"   final: {state.final_answer}")
     if state.stop:
         print(f"   ⛔ {state.stop.guard}: {state.stop.detail}")
-        await recorder.record_stop(state.stop)
-    await recorder.finish(state)
 
     tokens = sum(s.tokens_in + s.tokens_out for s in state.steps)
     latency = sum(s.latency_ms for s in state.steps)
@@ -149,7 +172,76 @@ async def resume_task(run_id: uuid.UUID, approve: bool, timeout_s: float) -> Non
         await engine.dispose()
 
 
-# CLI entry point: `harness run "<task>"` and `harness resume <run_id> [--approve]`.
+# Runs one eval case as a normal recorded run and scores it; a crash scores as a failed run.
+async def _eval_case(
+    engine, sessions, runtime: OllamaRuntime, version_id: int, case: Case
+) -> tuple[RunState, list[Score], uuid.UUID, float]:
+    recorder = await RunRecorder.start(
+        sessions, version_id, case.input, max_steps=EVAL_MAX_STEPS
+    )
+    state = new_run(case.input)
+    started = time.perf_counter()
+    try:
+        async with run_lock(engine, recorder.run_id):
+            await _execute(runtime, recorder, state, EVAL_MAX_STEPS, 120, recorder)
+    except Exception as exc:  # noqa: BLE001 - one broken case must not stop the eval
+        print(f"   error in {case.id}: {type(exc).__name__}: {exc}")
+    return (
+        state,
+        score_case(case, state),
+        recorder.run_id,
+        time.perf_counter() - started,
+    )
+
+
+# Prints pass rate, then each scorer's pass rate over the cases it applies to, plus mean tool precision/recall.
+def _print_summary(results: list[list[Score]], tokens: int, seconds: float) -> None:
+    passed = sum(all(s.passed for s in scores) for scores in results)
+    print(f"\npass rate  {passed}/{len(results)}  ({passed / len(results):.0%})")
+    for name in ("status", "tools", "args", "output"):
+        scores = [s for case in results for s in case if s.scorer == name]
+        if not scores:
+            continue
+        line = f"  {name:<8} {sum(s.passed for s in scores)}/{len(scores)}"
+        if name == "tools":
+            p = sum(s.metrics["precision"] for s in scores) / len(scores)
+            r = sum(s.metrics["recall"] for s in scores) / len(scores)
+            line += f"   precision {p:.2f}  recall {r:.2f}"
+        print(line)
+    print(f"  tokens {tokens}  time {seconds:.0f}s")
+
+
+# Runs every case of a dataset against one model, prints a line per case and the scores.
+async def eval_dataset(dataset: str, model: str, only: list[str] | None) -> None:
+    cases = [c for c in load_dataset(dataset) if not only or c.id in only]
+    engine, sessions = make_sessions()
+    client = None
+    try:
+        client, runtime, version_id = await _agent(sessions, model)
+        print(f"eval {dataset} · {model} · {len(cases)} cases\n")
+        results, tokens, total = [], 0, 0.0
+        for case in cases:
+            state, scores, run_id, seconds = await _eval_case(
+                engine, sessions, runtime, version_id, case
+            )
+            ok = all(s.passed for s in scores)
+            used = sum(s.tokens_in + s.tokens_out for s in state.steps)
+            tokens, total = tokens + used, total + seconds
+            print(
+                f"{'✓' if ok else '✗'} {case.id:<28} {state.status:<17} {used:>5} tok {seconds:>5.1f}s  run {str(run_id)[:8]}"
+            )
+            for s in scores:
+                if not s.passed:
+                    print(f"     {s.scorer}: {s.detail}")
+            results.append(scores)
+        _print_summary(results, tokens, total)
+    finally:
+        if client:
+            await client.aclose()
+        await engine.dispose()
+
+
+# CLI entry point: `harness run "<task>"`, `harness resume <run_id> [--approve]`, `harness eval --dataset <name>`.
 def main() -> None:
     parser = argparse.ArgumentParser(prog="harness")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -163,10 +255,18 @@ def main() -> None:
         "--approve", action="store_true", help="let the tool calls it waits on run"
     )
     resume_cmd.add_argument("--timeout", type=float, default=300)
+    eval_cmd = commands.add_parser("eval", help="score the agent on a dataset")
+    eval_cmd.add_argument("--dataset", default="github_v1")
+    eval_cmd.add_argument("--model", default=DEFAULT_MODEL)
+    eval_cmd.add_argument(
+        "--case", action="append", help="run only this case id (repeatable)"
+    )
     args = parser.parse_args()
     try:
         if args.command == "run":
             asyncio.run(run_task(args.task, args.max_steps, args.timeout))
+        elif args.command == "eval":
+            asyncio.run(eval_dataset(args.dataset, args.model, args.case))
         else:
             asyncio.run(resume_task(args.run_id, args.approve, args.timeout))
     except CannotResume as exc:
