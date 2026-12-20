@@ -4,6 +4,7 @@ import json
 import os
 import time
 import uuid
+from collections import Counter
 
 from harness.db import make_sessions
 from harness.evals import (
@@ -14,6 +15,7 @@ from harness.evals import (
     load_dataset,
     score_case,
 )
+from harness.failures import Failure, classify
 from harness.ollama import OllamaClient
 from harness.recorder import (
     CannotResume,
@@ -209,8 +211,10 @@ async def _eval_case(
     return state, scores, recorder.run_id, seconds
 
 
-# Prints pass rate, then each scorer's pass rate over the cases it applies to, plus mean tool precision/recall.
-def _print_summary(results: list[list[Score]], tokens: int, seconds: float) -> None:
+# Prints pass rate, each scorer's pass rate, mean tool precision/recall, and how many failures got each label.
+def _print_summary(
+    results: list[list[Score]], failures: list[Failure], tokens: int, seconds: float
+) -> None:
     passed = sum(case_passed(scores) for scores in results)
     print(f"\npass rate  {passed}/{len(results)}  ({passed / len(results):.0%})")
     for name in ("status", "tools", "args", "output", "judge"):
@@ -233,6 +237,9 @@ def _print_summary(results: list[list[Score]], tokens: int, seconds: float) -> N
     if pairs:
         agree = sum(o == j for o, j in pairs)
         print(f"  judge agrees with output rules on {agree}/{len(pairs)} cases")
+    if failures:
+        counts = Counter(f.label for f in failures).most_common()
+        print("  failures " + "  ".join(f"{label} {n}" for label, n in counts))
     print(f"  tokens {tokens}  time {seconds:.0f}s")
 
 
@@ -250,7 +257,7 @@ async def eval_dataset(
         print(
             f"eval {dataset} · {model} · judge {judge_model or 'off'} · {len(cases)} cases\n"
         )
-        results, tokens, total = [], 0, 0.0
+        results, failures, tokens, total = [], [], 0, 0.0
         for case in cases:
             state, scores, run_id, seconds = await _eval_case(
                 engine, sessions, runtime, version_id, case, judge
@@ -264,8 +271,13 @@ async def eval_dataset(
             for s in scores:
                 if not s.passed:
                     print(f"     {s.scorer}: {s.detail}")
+            if failure := classify(case, state, scores):
+                print(
+                    f"     → {failure.label} at step {failure.step}: {failure.detail}"
+                )
+                failures.append(failure)
             results.append(scores)
-        _print_summary(results, tokens, total)
+        _print_summary(results, failures, tokens, total)
     finally:
         for c in (client, judge):
             if c:
