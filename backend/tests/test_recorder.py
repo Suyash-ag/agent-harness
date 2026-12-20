@@ -8,25 +8,32 @@ from harness.recorder import RunRecorder, ensure_agent_version
 from harness.registry import ToolResult
 from harness.runtime import StepResult, ToolCallRecord, new_run
 
+CALLS = [
+    ToolCallRecord("calculator", {"expression": "2+2"}, ToolResult("4"), 1),
+    ToolCallRecord(
+        "get_issue",
+        {"repo": "acme/web", "number": 999},
+        ToolResult("LookupError: no issue 999", "tool_error"),
+        2,
+    ),
+]
 
-def _tool_step() -> StepResult:
-    return StepResult(
-        number=1,
-        assistant_message={"role": "assistant", "content": "", "tool_calls": []},
-        latency_ms=120,
-        tokens_in=50,
-        tokens_out=10,
-        tool_calls=[
-            ToolCallRecord("calculator", {"expression": "2+2"}, ToolResult("4"), 1),
-            ToolCallRecord(
-                "get_issue",
-                {"repo": "acme/web", "number": 999},
-                ToolResult("LookupError: no issue 999", "tool_error"),
-                2,
-            ),
-        ],
-        final_answer=None,
+
+async def _record_tool_step(recorder: RunRecorder) -> None:
+    await recorder.model_replied(
+        StepResult(
+            number=1,
+            assistant_message={"role": "assistant", "content": "", "tool_calls": []},
+            latency_ms=120,
+            tokens_in=50,
+            tokens_out=10,
+            tool_calls=[],
+            final_answer=None,
+        )
     )
+    for index, call in enumerate(CALLS):
+        await recorder.tool_started(index, call.name, call.arguments)
+        await recorder.tool_finished(call)
 
 
 async def _record_then_read(finish: bool):
@@ -34,7 +41,7 @@ async def _record_then_read(finish: bool):
     try:
         version_id = await ensure_agent_version(sessions, "test-model", "prompt", [])
         recorder = await RunRecorder.start(sessions, version_id, "task", max_steps=3)
-        await recorder.record_step(_tool_step())
+        await _record_tool_step(recorder)
         if finish:
             state = new_run("task")
             state.status, state.final_answer = "succeeded", "4"
@@ -86,7 +93,9 @@ def test_step_rows_are_committed_before_run_finishes():
     assert steps[2].input == {
         "name": "get_issue",
         "arguments": {"repo": "acme/web", "number": 999},
+        "key": f"{run.id}:1:1",
     }
+    assert steps[2].output == {"output": "LookupError: no issue 999"}
 
 
 def test_finish_stamps_status_answer_and_time():

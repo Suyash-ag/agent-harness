@@ -119,7 +119,7 @@ th{font-weight:700}
 <text x="750" y="124">JSON</text>
 <text x="332" y="158" text-anchor="end">tool call</text>
 <text x="388" y="185" text-anchor="start">result / error</text>
-<text x="530" y="193">after each step</text>
+<text x="530" y="193">reply, tool start, tool end</text>
 <text x="800" y="263">commit now</text>
 </g>
 <text x="20" y="30" font-size="12" opacity=".7">Built so far · yellow = the heart of the system</text>
@@ -136,8 +136,8 @@ th{font-weight:700}
 <article class="pb done"><b>2 · Tool registry</b><p><em>Problem:</em> the model sends wrong arguments (misnamed fields, wrong types), and a crashing tool would kill the whole run.</p><p><em>Built:</em> schemas generated from type hints, strict validation, and every failure turned into an error message the model can read.</p><p><em>Proof:</em> issue 999 → <code>tool_error</code>, and the run carries on.</p></article>
 <article class="pb done"><b>3 · Save runs</b><p><em>Problem:</em> once the terminal closes, the run is gone. You can't debug it, replay it, or measure it, and a crash loses everything.</p><p><em>Built:</em> <code>runs</code> + <code>steps</code> tables, with each step committed the moment it finishes.</p><p><em>Proof:</em> after <code>kill -9</code> partway through, steps 1–2 were still in Postgres.</p></article>
 <article class="pb done"><b>4 · Guardrails</b><p><em>Problem:</em> the model called <code>get_issue(999)</code> 4 times in a row, burned 3k tokens, and was still marked <code>succeeded</code>. Nothing stops a loop, a hang, or a dangerous action.</p><p><em>Built:</em> a loop guard (3rd identical call), a wall-clock timeout, max steps, and approval for <code>dangerous</code> tools.</p><p><em>Proof:</em> same prompt now → <code>loop_detected</code> after 2 calls. "Close issue 106" → <code>waiting_approval</code>, and the tool never ran.</p></article>
-<article class="pb next"><b>5 · Resume</b><p><em>Problem:</em> a killed run sits at <code>running</code> forever, and an approved <code>close_issue</code> has no way to continue. Restarting from scratch wastes work and could repeat side effects.</p><p><em>Will build:</em> rebuild the run from its saved steps and continue, without repeating tool calls that already finished.</p></article>
-<article class="pb"><b>6 · Evals</b><p><em>Problem:</em> "succeeded" only means the model stopped talking. The "bugs" vs "bug" run answered "no issues", which is wrong, and nothing noticed.</p><p><em>Will build:</em> datasets of tasks with expected answers, plus scorers.</p></article>
+<article class="pb done"><b>5 · Resume</b><p><em>Problem:</em> a killed run sits at <code>running</code> forever, and an approved <code>close_issue</code> has no way to continue. Worse, steps were saved only <em>after</em> all their tools ran, so a crash could leave a tool's side effect with no record of it. A restart would do it twice.</p><p><em>Built:</em> write-ahead rows (model reply first, then each tool as "started" before it runs, filled in after). Each call gets an idempotency key (<code>run:reply:index</code>). <code>harness resume &lt;id&gt; [--approve]</code> rebuilds the conversation from rows and runs only unfinished calls. A write tool caught mid-run goes back to a human instead of being repeated. A Postgres advisory lock stops two processes driving one run.</p><p><em>Proof:</em> <code>kill -9</code> after 4 calculator calls → resume rebuilt them, made 1 model call, answered 1712, and there are still 4 tool rows. The waiting "close issue 106" run → <code>--approve</code> → closed, <code>succeeded</code>.</p></article>
+<article class="pb next"><b>6 · Evals</b><p><em>Problem:</em> "succeeded" only means the model stopped talking. The "bugs" vs "bug" run answered "no issues", which is wrong, and nothing noticed.</p><p><em>Will build:</em> datasets of tasks with expected answers, plus scorers.</p></article>
 <article class="pb"><b>7 · Failure labels</b><p><em>Problem:</em> knowing a run failed isn't enough. You need to know <em>why</em>: wrong tool, bad arguments, a loop, a made-up success?</p><p><em>Will build:</em> a classifier that reads the saved steps and labels the cause.</p></article>
 <article class="pb"><b>8 · Dashboard</b><p><em>Problem:</em> SQL queries in a terminal don't show trends or let you click into a run.</p><p><em>Will build:</em> a React UI showing runs, step timelines, failures, cost and latency.</p></article>
 <article class="pb"><b>9 · Benchmarks</b><p><em>Problem:</em> "is the new prompt or model better?" is a guess without the same tests run on both.</p><p><em>Will build:</em> run one dataset across agent versions and compare scores side by side.</p></article>
@@ -150,7 +150,7 @@ th{font-weight:700}
 <li><b>3 · Model picks a tool</b><span>Replies: call <code>calculator</code> with <code>"17*23"</code>.</span></li>
 <li><b>4 · Guards check it</b><span>Third identical call? Dangerous tool? Then the run stops here and the tool never runs.</span></li>
 <li><b>5 · Registry runs it safely</b><span>Checks the arguments, runs the tool, and turns any crash into an error message.</span></li>
-<li><b>6 · Save the step</b><span>One <code>llm</code> row plus one <code>tool</code> row per call, committed before the next turn starts.</span></li>
+<li><b>6 · Save the step</b><span>The model reply is committed before any tool runs. Each tool row is committed as "started" before the tool runs and filled in when it returns.</span></li>
 <li><b>7 · Repeat or finish</b><span>The result goes back into the history. When the model calls no tool, its text is the answer and the run is stamped <code>succeeded</code>. A guard stop saves a <code>guard</code> row and its own status instead.</span></li>
 </ol>
 
@@ -169,7 +169,7 @@ status=succeeded steps=2 tokens=1043 llm_time=10496ms</pre>
 <tr><td>2</td><td>tool</td><td>—</td><td>7</td><td><code>get_issue</code> returns issue 104</td></tr>
 <tr><td>3</td><td>llm</td><td>—</td><td>4111</td><td>model writes the final answer</td></tr>
 </tbody></table></div>
-<p class="note">Kill the process halfway and the rows already written stay. The run is left at <code>status=running</code> with no <code>finished_at</code>. Resuming those runs is Phase 5.</p>
+<p class="note">Kill the process halfway and the rows already written stay. The run is left at <code>status=running</code> with no <code>finished_at</code>. <code>harness resume &lt;run_id&gt;</code> rebuilds it from those rows and carries on.</p>
 
 <h2>Why this project exists</h2>
 <p class="note">In Phase 2 the model searched for label <code>"bugs"</code> when the data uses <code>"bug"</code>. It got an empty list and confidently answered "no issues". The run still counted as a success. The harness is being built to catch failures like that one and say <em>why</em> they happened.</p>
@@ -181,8 +181,9 @@ status=succeeded steps=2 tokens=1043 llm_time=10496ms</pre>
 <div class="ph done"><b>2 · Tool registry</b>schemas, validation</div>
 <div class="ph done"><b>3 · Save runs</b>every step into Postgres</div>
 <div class="ph done"><b>4 · Guardrails</b>loops, timeouts, approval</div>
-<div class="ph next"><b>5 · Resume</b>continue killed or approved runs</div>
-<div class="ph"><b>6–9 · Later</b>evals, failure labels, dashboard, benchmarks</div>
+<div class="ph done"><b>5 · Resume</b>continue killed or approved runs</div>
+<div class="ph next"><b>6 · Evals</b>is the answer actually right?</div>
+<div class="ph"><b>7–9 · Later</b>failure labels, dashboard, benchmarks</div>
 </div>
 </main>
 </body>

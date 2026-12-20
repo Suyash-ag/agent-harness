@@ -28,13 +28,22 @@ def answer(text):
     return {"role": "assistant", "content": text}
 
 
-async def _noop(step):
-    pass
+class NullJournal:
+    async def model_replied(self, step):
+        pass
+
+    async def tool_started(self, index, name, arguments):
+        pass
+
+    async def tool_finished(self, record):
+        pass
 
 
 def run_with(replies, max_steps=10, timeout_s=5.0, delay_s=0.0):
     runtime = OllamaRuntime(ScriptedModel(replies, delay_s), default_registry())
-    return asyncio.run(run(runtime, new_run("task"), max_steps, timeout_s, _noop))
+    return asyncio.run(
+        run(runtime, new_run("task"), max_steps, timeout_s, NullJournal())
+    )
 
 
 def executed(state):

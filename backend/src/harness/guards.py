@@ -21,11 +21,15 @@ def call_key(name: str, arguments: dict) -> str:
     return f"{name}:{json.dumps(arguments, sort_keys=True)}"
 
 
-# Runs before every tool call: blocks dangerous tools and a call already made MAX_IDENTICAL_CALLS times.
+# Runs before every tool call: blocks dangerous tools (unless a human approved) and repeated identical calls.
 def check_tool_call(
-    registry: ToolRegistry, earlier_keys: list[str], name: str, arguments: dict
+    registry: ToolRegistry,
+    earlier_keys: list[str],
+    name: str,
+    arguments: dict,
+    approved: bool = False,
 ) -> GuardStop | None:
-    if registry.permission(name) == "dangerous":
+    if registry.permission(name) == "dangerous" and not approved:
         return GuardStop(
             "needs_approval", f"{name} is dangerous and needs human approval"
         )

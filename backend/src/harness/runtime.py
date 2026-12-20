@@ -1,8 +1,7 @@
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol
 
 from harness.guards import GuardStop, call_key, check_tool_call
 from harness.ollama import OllamaClient
@@ -74,6 +73,25 @@ def new_run(task: str) -> RunState:
     )
 
 
+# Where the loop reports progress the moment it happens, so a crash loses at most the tool call in flight.
+class Journal(Protocol):
+    # Called with the model's reply before any tool it asked for runs.
+    async def model_replied(self, step: StepResult) -> None: ...
+
+    # Called just before a tool runs; index is the call's position in the model's reply.
+    async def tool_started(self, index: int, name: str, arguments: dict) -> None: ...
+
+    # Called right after the tool returns.
+    async def tool_finished(self, record: ToolCallRecord) -> None: ...
+
+
+# Tool calls from the last model reply that never finished, found when a run is rebuilt for resume.
+@dataclass
+class Pending:
+    calls: list[tuple[int, dict]]
+    first_was_started: bool
+
+
 # Runs one agent turn against an Ollama model using the tools in a registry.
 class OllamaRuntime:
     # Keeps the model client and the tools this agent is allowed to use.
@@ -81,42 +99,80 @@ class OllamaRuntime:
         self._client = client
         self._registry = registry
 
-    # One turn: ask the model, guard-check and run each tool it requested, append everything to the history.
-    async def step(self, state: RunState) -> StepResult:
+    # One turn: ask the model, journal its reply, then guard-check and run each tool it requested.
+    async def step(self, state: RunState, journal: Journal) -> StepResult:
         response = await self._client.chat(state.messages, self._registry.schemas())
         message = response.message
         state.messages.append(message)
+        result = StepResult(
+            number=len(state.steps) + 1,
+            assistant_message=message,
+            latency_ms=response.latency_ms,
+            tokens_in=response.tokens_in,
+            tokens_out=response.tokens_out,
+            tool_calls=[],
+            final_answer=None,
+        )
+        state.steps.append(result)
+        await journal.model_replied(result)
+        calls = message.get("tool_calls") or []
+        if not calls:
+            result.final_answer = message.get("content", "")
+            return result
+        result.stop = await self.run_calls(
+            state, result, list(enumerate(calls)), journal
+        )
+        return result
 
-        records, stop = [], None
-        earlier_keys = state.call_keys()
-        for call in message.get("tool_calls") or []:
+    # Finishes the tool calls a crashed or paused run left behind, without asking the model again.
+    async def resume_calls(
+        self, state: RunState, pending: Pending, journal: Journal, approved: bool
+    ) -> GuardStop | None:
+        step = state.steps[-1]
+        index, first = pending.calls[0]
+        name = first["function"]["name"]
+        if (
+            pending.first_was_started
+            and self._registry.permission(name) != "read"
+            and not approved
+        ):
+            step.stop = GuardStop(
+                "needs_approval",
+                f"{name} (call {index}) started before the crash and may already have run",
+            )
+            return step.stop
+        step.stop = await self.run_calls(state, step, pending.calls, journal, approved)
+        return step.stop
+
+    # Runs tool calls in order, journaling each one; stops at the first call a guard blocks.
+    async def run_calls(
+        self,
+        state: RunState,
+        step: StepResult,
+        calls: list[tuple[int, dict]],
+        journal: Journal,
+        approved: bool = False,
+    ) -> GuardStop | None:
+        for index, call in calls:
             name, arguments = call["function"]["name"], call["function"]["arguments"]
-            stop = check_tool_call(self._registry, earlier_keys, name, arguments)
+            stop = check_tool_call(
+                self._registry, state.call_keys(), name, arguments, approved
+            )
             if stop:
-                break
-            earlier_keys.append(call_key(name, arguments))
+                return stop
+            await journal.tool_started(index, name, arguments)
             started = time.perf_counter()
             result = self._registry.invoke(name, arguments)
             tool_ms = int((time.perf_counter() - started) * 1000)
             state.messages.append(
                 {"role": "tool", "tool_name": name, "content": result.output}
             )
-            records.append(
-                ToolCallRecord(
-                    name=name, arguments=arguments, result=result, latency_ms=tool_ms
-                )
+            record = ToolCallRecord(
+                name=name, arguments=arguments, result=result, latency_ms=tool_ms
             )
-
-        return StepResult(
-            number=len(state.steps) + 1,
-            assistant_message=message,
-            latency_ms=response.latency_ms,
-            tokens_in=response.tokens_in,
-            tokens_out=response.tokens_out,
-            tool_calls=records,
-            final_answer=None if records or stop else message.get("content", ""),
-            stop=stop,
-        )
+            step.tool_calls.append(record)
+            await journal.tool_finished(record)
+        return None
 
 
 # Ends the run because a guard fired: remembers why and sets the matching status.
@@ -126,27 +182,34 @@ def _stopped(state: RunState, stop: GuardStop) -> RunState:
     return state
 
 
-# The agent loop: step until a final answer, a guard stop, max_steps, or the wall-clock timeout.
+# The agent loop: finish any pending calls, then step until a final answer, a guard stop, max_steps, or the timeout.
 async def run(
     runtime: OllamaRuntime,
     state: RunState,
     max_steps: int,
     timeout_s: float,
-    on_step: Callable[[StepResult], Awaitable[None]],
+    journal: Journal,
+    pending: Pending | None = None,
+    approved: bool = False,
 ) -> RunState:
     deadline = asyncio.timeout(timeout_s)
     try:
         async with deadline:
-            while len(state.steps) < max_steps:
-                result = await runtime.step(state)
-                state.steps.append(result)
-                await on_step(result)
-                if result.stop:
-                    return _stopped(state, result.stop)
-                if result.final_answer is not None:
-                    state.final_answer = result.final_answer
+            if pending:
+                stop = await runtime.resume_calls(state, pending, journal, approved)
+                if stop:
+                    return _stopped(state, stop)
+            while True:
+                last = state.steps[-1] if state.steps else None
+                if last and last.final_answer is not None:
+                    state.final_answer = last.final_answer
                     state.status = "succeeded"
                     return state
+                if last and last.stop:
+                    return _stopped(state, last.stop)
+                if len(state.steps) >= max_steps:
+                    break
+                await runtime.step(state, journal)
     except TimeoutError:
         if not deadline.expired():
             raise

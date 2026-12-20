@@ -17,6 +17,6 @@ uv run alembic upgrade head
 uv run harness run "what is 17*23 + 4"
 ```
 
-Every run and step is saved in Postgres (`runs`, `steps` tables).
+Every run and step is saved in Postgres (`runs`, `steps` tables). A run that was killed, or that stopped to wait for approval, continues with `uv run harness resume <run_id>` (add `--approve` to let a waiting dangerous tool run).
 
 Plan: [docs/plan.html](docs/plan.html) · Architecture: [docs/architecture.html](docs/architecture.html)
