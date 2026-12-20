@@ -4,6 +4,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -95,3 +96,49 @@ class Step(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+# One eval: a dataset run against one agent version; passed stays NULL until every case is scored.
+class Eval(Base):
+    __tablename__ = "evals"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    dataset: Mapped[str] = mapped_column(String(100))
+    agent_version_id: Mapped[int] = mapped_column(ForeignKey("agent_versions.id"))
+    judge_model: Mapped[str | None] = mapped_column(String(200))
+    case_count: Mapped[int]
+    passed: Mapped[int | None]
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+# One case of an eval: its run, every score, and, when it failed, the failure label and the turn that caused it.
+class EvalResult(Base):
+    __tablename__ = "eval_results"
+    __table_args__ = (
+        UniqueConstraint("eval_id", "case_id", name="eval_results_case_unique"),
+        CheckConstraint(
+            "failure_label IN ('incomplete', 'loop', 'wrong_tool', 'bad_args', "
+            "'hallucinated_success', 'wrong_output')",
+            name="eval_results_label_valid",
+        ),
+        CheckConstraint(
+            "passed = (failure_label IS NULL)", name="eval_results_failed_has_label"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    eval_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evals.id", ondelete="CASCADE")
+    )
+    case_id: Mapped[str] = mapped_column(String(100))
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), index=True
+    )
+    passed: Mapped[bool] = mapped_column(Boolean)
+    scores: Mapped[list] = mapped_column(JSONB)
+    failure_label: Mapped[str | None] = mapped_column(String(30))
+    failure_step: Mapped[int | None]
+    failure_detail: Mapped[str | None] = mapped_column(Text)
