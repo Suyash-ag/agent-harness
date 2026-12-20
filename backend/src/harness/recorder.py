@@ -31,16 +31,22 @@ def tool_key(run_id: uuid.UUID, llm_seq: int, index: int) -> str:
 
 # Finds or creates the agent_versions row for this exact config and returns its id.
 async def ensure_agent_version(
-    sessions: async_sessionmaker, model: str, system_prompt: str, tools: list[dict]
+    sessions: async_sessionmaker,
+    model: str,
+    system_prompt: str,
+    tools: list[dict],
+    runtime: str = "ollama",
 ) -> int:
     config = {"model": model, "system_prompt": system_prompt, "tools": tools}
+    # ollama is left out of the hash so versions recorded before runtimes existed keep their hash.
+    hashed = config if runtime == "ollama" else {**config, "runtime": runtime}
     config_hash = hashlib.sha256(
-        json.dumps(config, sort_keys=True).encode()
+        json.dumps(hashed, sort_keys=True).encode()
     ).hexdigest()
     async with sessions.begin() as session:
         await session.execute(
             insert(AgentVersion)
-            .values(config_hash=config_hash, **config)
+            .values(config_hash=config_hash, runtime=runtime, **config)
             .on_conflict_do_nothing(index_elements=["config_hash"])
         )
         return await session.scalar(
@@ -311,9 +317,10 @@ async def approved_since_pause(sessions: async_sessionmaker, run_id: uuid.UUID) 
 
 
 # Records a human approval for a run paused at waiting_approval; the next resume runs the calls it waits on.
+# Returns False when it was already approved, so callers queue at most one resume.
 async def approve_run(
     engine: AsyncEngine, sessions: async_sessionmaker, run_id: uuid.UUID
-) -> None:
+) -> bool:
     async with run_lock(engine, run_id):
         async with sessions() as session:
             run = await session.get(Run, run_id)
@@ -322,9 +329,10 @@ async def approve_run(
         if run.status != "waiting_approval":
             raise CannotResume(f"run is {run.status}, not waiting_approval")
         if await approved_since_pause(sessions, run_id):
-            return
+            return False
         recorder = await RunRecorder.reopen_for_append(sessions, run_id)
         await recorder.record_guard("approved", "human approved from the dashboard")
+        return True
 
 
 # Writes one eval to Postgres: the evals row first, then each case's result as soon as it is scored.

@@ -63,11 +63,11 @@ class RunState:
 
 
 # Starts a run with the system prompt and the user's task as the first two messages.
-def new_run(task: str) -> RunState:
+def new_run(task: str, system_prompt: str = SYSTEM_PROMPT) -> RunState:
     return RunState(
         task=task,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": task},
         ],
     )
@@ -85,6 +85,14 @@ class Journal(Protocol):
     async def tool_finished(self, record: ToolCallRecord) -> None: ...
 
 
+# What every runtime offers: drive a fresh run to its end, journaling as it goes.
+class Runtime(Protocol):
+    # Runs until a final answer, a guard stop, max_steps or the timeout, and sets the run's status.
+    async def drive(
+        self, state: RunState, max_steps: int, timeout_s: float, journal: Journal
+    ) -> RunState: ...
+
+
 # Tool calls from the last model reply that never finished, found when a run is rebuilt for resume.
 @dataclass
 class Pending:
@@ -98,6 +106,12 @@ class OllamaRuntime:
     def __init__(self, client: OllamaClient, registry: ToolRegistry):
         self._client = client
         self._registry = registry
+
+    # Drives a fresh run with the harness's own loop.
+    async def drive(
+        self, state: RunState, max_steps: int, timeout_s: float, journal: Journal
+    ) -> RunState:
+        return await run(self, state, max_steps, timeout_s, journal)
 
     # One turn: ask the model, journal its reply, then guard-check and run each tool it requested.
     async def step(self, state: RunState, journal: Journal) -> StepResult:
@@ -176,7 +190,7 @@ class OllamaRuntime:
 
 
 # Ends the run because a guard fired: remembers why and sets the matching status.
-def _stopped(state: RunState, stop: GuardStop) -> RunState:
+def stop_run(state: RunState, stop: GuardStop) -> RunState:
     state.stop = stop
     state.status = STATUS_FOR_GUARD[stop.guard]
     return state
@@ -198,7 +212,7 @@ async def run(
             if pending:
                 stop = await runtime.resume_calls(state, pending, journal, approved)
                 if stop:
-                    return _stopped(state, stop)
+                    return stop_run(state, stop)
             while True:
                 last = state.steps[-1] if state.steps else None
                 if last and last.final_answer is not None:
@@ -206,14 +220,14 @@ async def run(
                     state.status = "succeeded"
                     return state
                 if last and last.stop:
-                    return _stopped(state, last.stop)
+                    return stop_run(state, last.stop)
                 if len(state.steps) >= max_steps:
                     break
                 await runtime.step(state, journal)
     except TimeoutError:
         if not deadline.expired():
             raise
-        return _stopped(state, GuardStop("timeout", f"run exceeded {timeout_s}s"))
-    return _stopped(
+        return stop_run(state, GuardStop("timeout", f"run exceeded {timeout_s}s"))
+    return stop_run(
         state, GuardStop("max_steps", f"no final answer after {max_steps} steps")
     )
