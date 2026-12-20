@@ -23,10 +23,12 @@ def print_step(step: StepResult) -> None:
             print(f"   ✗ [{call.result.error}] {call.result.output}")
     if step.final_answer is not None:
         print(f"   final: {step.final_answer}")
+    if step.stop is not None:
+        print(f"   ⛔ {step.stop.guard}: {step.stop.detail}")
 
 
 # Runs one task end to end, recording every step to Postgres, and prints the totals.
-async def run_task(task: str, max_steps: int) -> None:
+async def run_task(task: str, max_steps: int, timeout_s: float) -> None:
     model = os.environ.get("MODEL", "qwen2.5:7b")
     registry = default_registry()
     client = OllamaClient(
@@ -47,10 +49,16 @@ async def run_task(task: str, max_steps: int) -> None:
 
         state = new_run(task)
         try:
-            await run(OllamaRuntime(client, registry), state, max_steps, on_step)
+            await run(
+                OllamaRuntime(client, registry), state, max_steps, timeout_s, on_step
+            )
         except Exception as exc:
             await recorder.finish(state, error=f"{type(exc).__name__}: {exc}")
             raise
+        if state.stop and state.stop.guard in ("max_steps", "timeout"):
+            print(f"   ⛔ {state.stop.guard}: {state.stop.detail}")
+        if state.stop:
+            await recorder.record_guard(state.stop)
         await recorder.finish(state)
     finally:
         await client.aclose()
@@ -70,8 +78,9 @@ def main() -> None:
     run_cmd = commands.add_parser("run", help="run the agent on one task")
     run_cmd.add_argument("task")
     run_cmd.add_argument("--max-steps", type=int, default=10)
+    run_cmd.add_argument("--timeout", type=float, default=300, help="seconds per run")
     args = parser.parse_args()
-    asyncio.run(run_task(args.task, args.max_steps))
+    asyncio.run(run_task(args.task, args.max_steps, args.timeout))
 
 
 if __name__ == "__main__":

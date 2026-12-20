@@ -48,3 +48,14 @@ def get_issue(
         if issue["number"] == number:
             return issue
     raise LookupError(f"issue #{number} not found in {repo}")
+
+
+# Tool (dangerous): closes an issue. Fake: changes nothing, but the guard must stop it before it runs.
+@tool("Close a GitHub issue with a reason.", permission="dangerous")
+def close_issue(
+    repo: Repo,
+    number: Annotated[int, Field(description="Issue number")],
+    reason: Annotated[str, Field(description="Why the issue is being closed")],
+) -> str:
+    _issues(repo)
+    return f"closed {repo}#{number}: {reason}"

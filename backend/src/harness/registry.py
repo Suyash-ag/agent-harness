@@ -84,6 +84,11 @@ class ToolRegistry:
     def schemas(self) -> list[dict]:
         return [t.schema() for t in self._tools.values()]
 
+    # The permission level of a tool, or None if no such tool exists.
+    def permission(self, name: str) -> Permission | None:
+        found = self._tools.get(name)
+        return found.permission if found else None
+
     # Validates the model's arguments, runs the tool, and turns every failure into a ToolResult.
     def invoke(self, name: str, arguments: Any) -> ToolResult:
         found = self._tools.get(name)

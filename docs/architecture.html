@@ -35,12 +35,19 @@ pre{background:var(--plane);padding:16px;font-size:13px;line-height:1.5;margin:0
 table{border-collapse:collapse;width:100%;font-size:15px;margin-bottom:16px}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--plane)}
 th{font-weight:700}
+.probs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:2px;background:var(--plane)}
+.pb{background:var(--bg);padding:16px 18px}
+.pb b{display:block;font-size:17px;margin-bottom:6px}
+.pb p{margin:0 0 6px;font-size:15px}
+.pb em{font-style:normal;font-weight:700}
+.pb.done b::after{content:" ✓"}
+.pb.next{background:var(--hi);color:var(--hi-ink)}
 </style>
 </head>
 <body>
 <main>
-<h1>The agent harness so far: a loop that talks to a model, runs tools, and saves every step</h1>
-<p class="lede">Phases 0–3 are built. You type a task. The loop asks the local model what to do, runs any tool the model asks for, feeds the result back, and repeats until the model gives an answer. Each step is written to Postgres the moment it finishes, so a crash loses nothing that already happened.</p>
+<h1>The agent harness so far: a loop that talks to a model, runs tools safely, and saves every step</h1>
+<p class="lede">Phases 0–4 are built. You type a task. The loop asks the local model what to do, runs any tool the model asks for, feeds the result back, and repeats until the model gives an answer. Each step is written to Postgres the moment it finishes, so a crash loses nothing that already happened. Guards check every tool call before it runs and stop runs that loop, take too long, or try something dangerous.</p>
 
 <figure>
 <svg viewBox="0 0 960 500" role="img" aria-label="Task flows from the CLI to the agent loop, which exchanges messages with Ollama and sends tool calls through the tool registry to the tools, then returns the final answer. After every step the recorder commits it to Postgres.">
@@ -58,6 +65,7 @@ th{font-weight:700}
 <rect x="400" y="404" width="180" height="68"/>
 <rect x="790" y="404" width="170" height="68"/>
 <rect x="560" y="236" width="160" height="68"/>
+<rect x="280" y="176" width="90" height="46"/>
 </g>
 <rect x="280" y="60" width="160" height="68" fill="#ffe600" stroke="currentColor" stroke-width="1.5"/>
 
@@ -71,6 +79,7 @@ th{font-weight:700}
 <text x="490" y="433">list_issues · get_issue</text>
 <text x="875" y="433">Postgres</text>
 <text x="640" y="265">Recorder</text>
+<text x="325" y="196">Guards</text>
 </g>
 <g font-size="11.5" text-anchor="middle" opacity=".8">
 <text x="100" y="109">__main__.py</text>
@@ -82,6 +91,7 @@ th{font-weight:700}
 <text x="490" y="453">fake GitHub data (JSON)</text>
 <text x="875" y="453">agent_versions · runs · steps</text>
 <text x="640" y="285">recorder.py</text>
+<text x="325" y="212">loop · approval</text>
 </g>
 
 <!-- arrows -->
@@ -92,7 +102,8 @@ th{font-weight:700}
 <line x1="540" y1="106" x2="442" y2="106"/>
 <line x1="700" y1="82" x2="798" y2="82"/>
 <line x1="800" y1="106" x2="702" y2="106"/>
-<line x1="340" y1="128" x2="340" y2="234"/>
+<line x1="340" y1="128" x2="340" y2="174"/>
+<line x1="340" y1="222" x2="340" y2="234"/>
 <line x1="380" y1="236" x2="380" y2="130"/>
 <path d="M330 304 L330 360 L240 360 L240 402"/>
 <path d="M390 304 L390 360 L490 360 L490 402"/>
@@ -106,7 +117,7 @@ th{font-weight:700}
 <text x="490" y="124">reply</text>
 <text x="750" y="76">/api/chat</text>
 <text x="750" y="124">JSON</text>
-<text x="332" y="185" text-anchor="end">tool call</text>
+<text x="332" y="158" text-anchor="end">tool call</text>
 <text x="388" y="185" text-anchor="start">result / error</text>
 <text x="530" y="193">after each step</text>
 <text x="800" y="263">commit now</text>
@@ -117,14 +128,30 @@ th{font-weight:700}
 <figcaption>Everything runs on your laptop. Ollama runs natively for GPU speed. Postgres runs in Docker. The recorder commits each step in its own transaction.</figcaption>
 </figure>
 
+<h2>What problem each phase solves</h2>
+<p class="lede">Each phase exists because something concrete goes wrong without it. The examples are real runs from this project.</p>
+<div class="probs">
+<article class="pb done"><b>0 · Setup</b><p><em>Problem:</em> to learn agents for ₹0 you need a model that runs locally and supports tool calling.</p><p><em>Built:</em> Ollama with qwen2.5:7b on the Mac GPU, plus Postgres in Docker.</p><p><em>Proof:</em> the model replied with a <code>calculator</code> tool call on the first try.</p></article>
+<article class="pb done"><b>1 · Agent loop</b><p><em>Problem:</em> a model can't do anything. It can only <em>say</em> "call calculator". Something has to run the tool and hand back the result, again and again.</p><p><em>Built:</em> a bounded loop: ask model → run tools → append results → repeat.</p><p><em>Proof:</em> "17*23 + 4" → 395 in 2 steps.</p></article>
+<article class="pb done"><b>2 · Tool registry</b><p><em>Problem:</em> the model sends wrong arguments (misnamed fields, wrong types), and a crashing tool would kill the whole run.</p><p><em>Built:</em> schemas generated from type hints, strict validation, and every failure turned into an error message the model can read.</p><p><em>Proof:</em> issue 999 → <code>tool_error</code>, and the run carries on.</p></article>
+<article class="pb done"><b>3 · Save runs</b><p><em>Problem:</em> once the terminal closes, the run is gone. You can't debug it, replay it, or measure it, and a crash loses everything.</p><p><em>Built:</em> <code>runs</code> + <code>steps</code> tables, with each step committed the moment it finishes.</p><p><em>Proof:</em> after <code>kill -9</code> partway through, steps 1–2 were still in Postgres.</p></article>
+<article class="pb done"><b>4 · Guardrails</b><p><em>Problem:</em> the model called <code>get_issue(999)</code> 4 times in a row, burned 3k tokens, and was still marked <code>succeeded</code>. Nothing stops a loop, a hang, or a dangerous action.</p><p><em>Built:</em> a loop guard (3rd identical call), a wall-clock timeout, max steps, and approval for <code>dangerous</code> tools.</p><p><em>Proof:</em> same prompt now → <code>loop_detected</code> after 2 calls. "Close issue 106" → <code>waiting_approval</code>, and the tool never ran.</p></article>
+<article class="pb next"><b>5 · Resume</b><p><em>Problem:</em> a killed run sits at <code>running</code> forever, and an approved <code>close_issue</code> has no way to continue. Restarting from scratch wastes work and could repeat side effects.</p><p><em>Will build:</em> rebuild the run from its saved steps and continue, without repeating tool calls that already finished.</p></article>
+<article class="pb"><b>6 · Evals</b><p><em>Problem:</em> "succeeded" only means the model stopped talking. The "bugs" vs "bug" run answered "no issues", which is wrong, and nothing noticed.</p><p><em>Will build:</em> datasets of tasks with expected answers, plus scorers.</p></article>
+<article class="pb"><b>7 · Failure labels</b><p><em>Problem:</em> knowing a run failed isn't enough. You need to know <em>why</em>: wrong tool, bad arguments, a loop, a made-up success?</p><p><em>Will build:</em> a classifier that reads the saved steps and labels the cause.</p></article>
+<article class="pb"><b>8 · Dashboard</b><p><em>Problem:</em> SQL queries in a terminal don't show trends or let you click into a run.</p><p><em>Will build:</em> a React UI showing runs, step timelines, failures, cost and latency.</p></article>
+<article class="pb"><b>9 · Benchmarks</b><p><em>Problem:</em> "is the new prompt or model better?" is a guess without the same tests run on both.</p><p><em>Will build:</em> run one dataset across agent versions and compare scores side by side.</p></article>
+</div>
+
 <h2>One run, step by step</h2>
 <ol class="steps">
 <li><b>1 · You ask</b><span><code>harness run "what is 17*23 + 4"</code></span></li>
 <li><b>2 · Loop asks the model</b><span>Sends the chat history and the list of tools it may use.</span></li>
 <li><b>3 · Model picks a tool</b><span>Replies: call <code>calculator</code> with <code>"17*23"</code>.</span></li>
-<li><b>4 · Registry runs it safely</b><span>Checks the arguments, runs the tool, and turns any crash into an error message.</span></li>
-<li><b>5 · Save the step</b><span>One <code>llm</code> row plus one <code>tool</code> row per call, committed before the next turn starts.</span></li>
-<li><b>6 · Repeat or finish</b><span>The result goes back into the history. When the model calls no tool, its text is the answer, and the run is stamped <code>succeeded</code>.</span></li>
+<li><b>4 · Guards check it</b><span>Third identical call? Dangerous tool? Then the run stops here and the tool never runs.</span></li>
+<li><b>5 · Registry runs it safely</b><span>Checks the arguments, runs the tool, and turns any crash into an error message.</span></li>
+<li><b>6 · Save the step</b><span>One <code>llm</code> row plus one <code>tool</code> row per call, committed before the next turn starts.</span></li>
+<li><b>7 · Repeat or finish</b><span>The result goes back into the history. When the model calls no tool, its text is the answer and the run is stamped <code>succeeded</code>. A guard stop saves a <code>guard</code> row and its own status instead.</span></li>
 </ol>
 
 <h2>A real run, and what got saved</h2>
@@ -153,8 +180,9 @@ status=succeeded steps=2 tokens=1043 llm_time=10496ms</pre>
 <div class="ph done"><b>1 · Agent loop</b>model ⇄ tools</div>
 <div class="ph done"><b>2 · Tool registry</b>schemas, validation</div>
 <div class="ph done"><b>3 · Save runs</b>every step into Postgres</div>
-<div class="ph next"><b>4 · Guardrails</b>block unsafe tool calls</div>
-<div class="ph"><b>5–9 · Later</b>resume, evals, failure labels, dashboard, benchmarks</div>
+<div class="ph done"><b>4 · Guardrails</b>loops, timeouts, approval</div>
+<div class="ph next"><b>5 · Resume</b>continue killed or approved runs</div>
+<div class="ph"><b>6–9 · Later</b>evals, failure labels, dashboard, benchmarks</div>
 </div>
 </main>
 </body>

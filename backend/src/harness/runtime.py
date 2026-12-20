@@ -1,8 +1,10 @@
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from harness.guards import GuardStop, call_key, check_tool_call
 from harness.ollama import OllamaClient
 from harness.registry import ToolRegistry, ToolResult
 
@@ -31,16 +33,34 @@ class StepResult:
     tokens_out: int
     tool_calls: list[ToolCallRecord]
     final_answer: str | None
+    stop: GuardStop | None = None
 
 
-# The whole run: the task, the message history sent to the model, status, and every step so far.
+RunStatus = Literal[
+    "running", "succeeded", "max_steps", "loop_detected", "timeout", "waiting_approval"
+]
+
+STATUS_FOR_GUARD: dict[str, RunStatus] = {
+    "max_steps": "max_steps",
+    "loop_detected": "loop_detected",
+    "timeout": "timeout",
+    "needs_approval": "waiting_approval",
+}
+
+
+# The whole run: the task, the message history sent to the model, status, every step, and why a guard stopped it.
 @dataclass
 class RunState:
     task: str
     messages: list[dict]
-    status: Literal["running", "succeeded", "max_steps"] = "running"
+    status: RunStatus = "running"
     steps: list[StepResult] = field(default_factory=list)
     final_answer: str | None = None
+    stop: GuardStop | None = None
+
+    # Keys of every tool call made so far, used by the loop guard.
+    def call_keys(self) -> list[str]:
+        return [call_key(c.name, c.arguments) for s in self.steps for c in s.tool_calls]
 
 
 # Starts a run with the system prompt and the user's task as the first two messages.
@@ -61,15 +81,20 @@ class OllamaRuntime:
         self._client = client
         self._registry = registry
 
-    # One turn: ask the model, run any tools it requested, append everything to the history.
+    # One turn: ask the model, guard-check and run each tool it requested, append everything to the history.
     async def step(self, state: RunState) -> StepResult:
         response = await self._client.chat(state.messages, self._registry.schemas())
         message = response.message
         state.messages.append(message)
 
-        records = []
+        records, stop = [], None
+        earlier_keys = state.call_keys()
         for call in message.get("tool_calls") or []:
             name, arguments = call["function"]["name"], call["function"]["arguments"]
+            stop = check_tool_call(self._registry, earlier_keys, name, arguments)
+            if stop:
+                break
+            earlier_keys.append(call_key(name, arguments))
             started = time.perf_counter()
             result = self._registry.invoke(name, arguments)
             tool_ms = int((time.perf_counter() - started) * 1000)
@@ -89,24 +114,43 @@ class OllamaRuntime:
             tokens_in=response.tokens_in,
             tokens_out=response.tokens_out,
             tool_calls=records,
-            final_answer=None if records else message.get("content", ""),
+            final_answer=None if records or stop else message.get("content", ""),
+            stop=stop,
         )
 
 
-# The agent loop: keep stepping until the model gives a final answer or max_steps is reached.
+# Ends the run because a guard fired: remembers why and sets the matching status.
+def _stopped(state: RunState, stop: GuardStop) -> RunState:
+    state.stop = stop
+    state.status = STATUS_FOR_GUARD[stop.guard]
+    return state
+
+
+# The agent loop: step until a final answer, a guard stop, max_steps, or the wall-clock timeout.
 async def run(
     runtime: OllamaRuntime,
     state: RunState,
     max_steps: int,
+    timeout_s: float,
     on_step: Callable[[StepResult], Awaitable[None]],
 ) -> RunState:
-    while len(state.steps) < max_steps:
-        result = await runtime.step(state)
-        state.steps.append(result)
-        await on_step(result)
-        if result.final_answer is not None:
-            state.final_answer = result.final_answer
-            state.status = "succeeded"
-            return state
-    state.status = "max_steps"
-    return state
+    deadline = asyncio.timeout(timeout_s)
+    try:
+        async with deadline:
+            while len(state.steps) < max_steps:
+                result = await runtime.step(state)
+                state.steps.append(result)
+                await on_step(result)
+                if result.stop:
+                    return _stopped(state, result.stop)
+                if result.final_answer is not None:
+                    state.final_answer = result.final_answer
+                    state.status = "succeeded"
+                    return state
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        return _stopped(state, GuardStop("timeout", f"run exceeded {timeout_s}s"))
+    return _stopped(
+        state, GuardStop("max_steps", f"no final answer after {max_steps} steps")
+    )

@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from harness.db import AgentVersion, Run, Step
+from harness.guards import GuardStop
 from harness.runtime import RunState, StepResult
 
 
@@ -75,6 +76,17 @@ class RunRecorder:
             )
         async with self._sessions.begin() as session:
             session.add_all(rows)
+
+    # Commits a guard row saying which guard stopped the run and why.
+    async def record_guard(self, stop: GuardStop) -> None:
+        row = self._row(
+            kind="guard",
+            input=None,
+            output={"guard": stop.guard, "detail": stop.detail},
+            latency_ms=0,
+        )
+        async with self._sessions.begin() as session:
+            session.add(row)
 
     # Stamps the final status, answer or error, and finished_at on the runs row.
     async def finish(self, state: RunState, error: str | None = None) -> None:
