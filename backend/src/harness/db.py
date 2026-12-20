@@ -8,10 +8,12 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -36,12 +38,18 @@ class Base(DeclarativeBase):
     pass
 
 
-# One agent configuration (model + prompt + tool schemas), stored once and shared by every run that uses it.
+# One agent configuration (runtime + model + prompt + tool schemas), stored once and shared by every run that uses it.
 class AgentVersion(Base):
     __tablename__ = "agent_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "runtime IN ('ollama', 'langgraph')", name="agent_versions_runtime_valid"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     config_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    runtime: Mapped[str] = mapped_column(String(20), server_default="ollama")
     model: Mapped[str] = mapped_column(String(200))
     system_prompt: Mapped[str] = mapped_column(Text)
     tools: Mapped[list] = mapped_column(JSONB)
@@ -98,11 +106,25 @@ class Step(Base):
     )
 
 
+# One benchmark: the same dataset run against several agent versions, one eval each.
+class Benchmark(Base):
+    __tablename__ = "benchmarks"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    dataset: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 # One eval: a dataset run against one agent version; passed stays NULL until every case is scored.
 class Eval(Base):
     __tablename__ = "evals"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    benchmark_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("benchmarks.id", ondelete="CASCADE"), index=True
+    )
     dataset: Mapped[str] = mapped_column(String(100))
     agent_version_id: Mapped[int] = mapped_column(ForeignKey("agent_versions.id"))
     judge_model: Mapped[str | None] = mapped_column(String(200))
@@ -142,3 +164,40 @@ class EvalResult(Base):
     failure_label: Mapped[str | None] = mapped_column(String(30))
     failure_step: Mapped[int | None]
     failure_detail: Mapped[str | None] = mapped_column(Text)
+
+
+# The work queue: one eval case to run, or one approved run to resume; workers claim queued jobs.
+# A running job whose worker died is requeued once its started_at is older than the stale limit.
+class Job(Base):
+    __tablename__ = "jobs"
+    __table_args__ = (
+        CheckConstraint("kind IN ('case', 'resume')", name="jobs_kind_valid"),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'done', 'failed')",
+            name="jobs_status_valid",
+        ),
+        CheckConstraint(
+            "(kind = 'case' AND eval_id IS NOT NULL AND case_id IS NOT NULL) "
+            "OR (kind = 'resume' AND run_id IS NOT NULL)",
+            name="jobs_kind_has_target",
+        ),
+        Index("ix_jobs_queued", "id", postgresql_where=text("status = 'queued'")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(10))
+    eval_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("evals.id", ondelete="CASCADE"), index=True
+    )
+    case_id: Mapped[str | None] = mapped_column(String(100))
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE")
+    )
+    status: Mapped[str] = mapped_column(String(10), server_default="queued")
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
