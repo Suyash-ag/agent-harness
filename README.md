@@ -2,10 +2,28 @@
 
 Run agents, record every step, score them against datasets, and explain why they failed. Local-only.
 
+## How it fits together
+```mermaid
+flowchart LR
+  UI[Dashboard<br/>React · nginx :8080] -->|/api| API[API<br/>FastAPI]
+  CLI[CLI<br/>run · eval · bench] --> PG
+  API -->|read · queue jobs| PG[(Postgres<br/>runs · steps · evals · jobs)]
+  W[Workers × 2] -->|claim job · save result| PG
+  W --> H[Harness loop]
+  W --> LG[LangGraph]
+  CLI --> H
+  H -->|guards · tools| T[Tools]
+  LG -->|guards · tools| T
+  H --> O[Ollama on host<br/>qwen2.5:7b]
+  LG --> O
+```
+Each model reply and each tool call is committed to Postgres before the next one runs, so a killed run resumes from its last row. Guards check every tool call; a dangerous one pauses the run for a human. A failed eval case gets a label (`bad_args`, `wrong_output`, …) and the turn that caused it. More detail, with the problem each phase solves: [docs/architecture.html](docs/architecture.html).
+
 ## Prerequisites
 - Docker
 - Ollama running on the host (not in Docker; macOS containers have no GPU):
   `brew install ollama && brew services start ollama && ollama pull qwen2.5:7b`
+  (also `ollama pull llama3.2:3b` for the benchmark's small model and the `--judge`)
 - uv
 - Node 20+ (only for working on the UI outside Docker)
 
@@ -64,5 +82,8 @@ What the table says, and what it doesn't:
    ![failed run](docs/img/failed-run.png)
 3. The benchmark compares agents on the same 24 cases:
    ![benchmark](docs/img/benchmark.png)
+
+## Tests
+`cd backend && uv run pytest` (needs the compose Postgres). Unit tests cover the scorers, the failure classifier, the guards and the tools; the rest exercise the recorder, resume, queue, API and both runtimes against real Postgres with scripted models. `tests/test_replay.py` replays qwen2.5:7b's recorded replies for all 24 cases through the full harness and checks it still scores 18/24 with the same labels and turns, so a change to the loop, scorers or classifier shows up without running a model.
 
 Plan: [docs/plan.html](docs/plan.html) · Architecture: [docs/architecture.html](docs/architecture.html)
