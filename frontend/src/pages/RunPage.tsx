@@ -61,7 +61,7 @@ export function RunPage({ id }: { id: string }) {
     <>
       <h1>{data.task}</h1>
       <p className="muted">
-        <Status status={data.status} /> · {data.model} · {data.tokens} tokens · {took(data.started_at, data.finished_at)} · {when(data.started_at)} · <code>{data.id}</code>
+        <Status status={data.status} /> · {data.agent} · {data.tokens} tokens · {took(data.started_at, data.finished_at)} · {when(data.started_at)} · <code>{data.id}</code>
       </p>
       {result && !result.passed && (
         <div className="failure">
@@ -73,7 +73,7 @@ export function RunPage({ id }: { id: string }) {
       {data.status === 'waiting_approval' && (
         <div className="approve">
           {approved ? (
-            <>Approved. Continue it with <code>uv run harness resume {data.id}</code></>
+            <>Approved. A running worker continues it; without one, run <code>uv run harness resume {data.id}</code></>
           ) : (
             <>
               <button onClick={approve}>Approve</button> lets these calls run:

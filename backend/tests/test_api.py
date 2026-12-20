@@ -2,10 +2,10 @@ import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from harness.api import app
-from harness.db import Eval, Run, make_sessions
+from harness.db import Benchmark, Eval, Job, Run, make_sessions
 from harness.evals import Score
 from harness.failures import Failure
 from harness.recorder import EvalRecorder, RunRecorder, ensure_agent_version
@@ -61,7 +61,8 @@ async def _cleanup(run_id, eval_id):
     engine, sessions = make_sessions()
     try:
         async with sessions.begin() as session:
-            await session.execute(delete(Eval).where(Eval.id == eval_id))
+            if eval_id:
+                await session.execute(delete(Eval).where(Eval.id == eval_id))
             await session.execute(delete(Run).where(Run.id == run_id))
     finally:
         await engine.dispose()
@@ -127,3 +128,79 @@ def test_unknown_ids_are_404(client):
     assert client.get(f"/api/runs/{missing}").status_code == 404
     assert client.get(f"/api/evals/{missing}").status_code == 404
     assert client.post(f"/api/runs/{missing}/approve").status_code == 404
+
+
+def test_starting_a_benchmark_checks_dataset_and_agents(client):
+    bad_agent = client.post(
+        "/api/benchmarks", json={"dataset": "github_v1", "agents": ["crewai/x"]}
+    )
+    assert bad_agent.status_code == 422 and "crewai" in bad_agent.json()["detail"]
+    bad_dataset = client.post(
+        "/api/benchmarks", json={"dataset": "nope", "agents": ["qwen2.5:7b"]}
+    )
+    assert bad_dataset.status_code == 422
+    too_many = client.post(
+        "/api/benchmarks", json={"dataset": "github_v1", "agents": ["m"] * 7}
+    )
+    assert too_many.status_code == 422
+
+
+def test_starting_a_benchmark_queues_every_case_for_every_agent(client):
+    body = client.post(
+        "/api/benchmarks",
+        json={"dataset": "github_v1", "agents": ["test-a", "langgraph/test-a@careful"]},
+    ).json()
+    try:
+        assert (body["agents"], body["jobs_done"], body["jobs_total"]) == (2, 0, 48)
+        assert sorted(r["agent"] for r in body["rows"]) == [
+            "langgraph/test-a@careful",
+            "test-a",
+        ]
+        listed = client.get("/api/benchmarks").json()
+        assert body["id"] in [b["id"] for b in listed]
+    finally:
+        asyncio.run(_delete_benchmark(body["id"]))
+
+
+async def _delete_benchmark(benchmark_id):
+    engine, sessions = make_sessions()
+    try:
+        async with sessions.begin() as session:
+            await session.execute(delete(Benchmark).where(Benchmark.id == benchmark_id))
+    finally:
+        await engine.dispose()
+
+
+def test_approving_a_paused_run_queues_one_resume(client):
+    async def paused_run():
+        engine, sessions = make_sessions()
+        try:
+            version_id = await ensure_agent_version(sessions, "test-model", "p", [])
+            run = await RunRecorder.start(sessions, version_id, "close it", 5)
+            await run.model_replied(reply(1))
+            state = new_run("close it")
+            state.status = "waiting_approval"
+            await run.finish(state)
+            return run.run_id
+        finally:
+            await engine.dispose()
+
+    async def resume_jobs(run_id):
+        engine, sessions = make_sessions()
+        try:
+            async with sessions() as session:
+                return (
+                    await session.scalars(
+                        select(Job.status).where(Job.run_id == run_id)
+                    )
+                ).all()
+        finally:
+            await engine.dispose()
+
+    run_id = asyncio.run(paused_run())
+    try:
+        assert client.post(f"/api/runs/{run_id}/approve").status_code == 204
+        assert client.post(f"/api/runs/{run_id}/approve").status_code == 204
+        assert asyncio.run(resume_jobs(run_id)) == ["queued"]
+    finally:
+        asyncio.run(_cleanup(run_id, None))

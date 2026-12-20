@@ -17,8 +17,8 @@ export function EvalPage({ id }: { id: string }) {
   const passed = data.results.length - failed.length
   return (
     <>
-      <h1>{data.dataset} · {data.model}</h1>
-      <p className="muted">{when(data.started_at)} · judge {data.judge_model ?? 'off'}</p>
+      <h1>{data.dataset} · {data.agent}</h1>
+      <p className="muted">{when(data.started_at)} · judge {data.judge_model ?? 'off'}{data.benchmark_id && <> · part of <a href={`#/benchmarks/${data.benchmark_id}`}>a benchmark</a></>}</p>
       <div className="cards">
         <div className="card"><b>{data.results.length ? Math.round((100 * passed) / data.results.length) : 0}%</b>passed ({passed}/{data.results.length}{data.passed === null ? ', still running' : ''})</div>
         {labels.map(([label, n]) => (

@@ -17,16 +17,52 @@ cd backend
 uv run harness run "what is 17*23 + 4"
 ```
 
-`docker compose up` starts Postgres, the API (which applies migrations on start) and the dashboard:
+`docker compose up` starts Postgres, the API (which applies migrations on start), a worker that runs queued jobs against Ollama on the host, and the dashboard:
 - Dashboard: http://localhost:8080. Shows runs, each run's steps with the failed turn highlighted, and evals with failure labels.
 - API docs: http://localhost:8000/docs
 
-The dashboard is read-only, except **Approve** on a run waiting for approval. After approving, continue the run with `uv run harness resume <run_id>`.
+On the dashboard, **Approve** on a paused run shows the exact calls it will let run; the worker then continues the run. **Benchmarks** queues a new comparison.
 
 UI development with hot reload: `cd frontend && npm install && npm run dev` (http://localhost:5173, forwards `/api` to the API on port 8000).
 
 Every run and step is saved in Postgres (`runs`, `steps` tables). A run that was killed, or that stopped to wait for approval, continues with `uv run harness resume <run_id>` (add `--approve` to let a waiting dangerous tool run).
 
 Score the agent on the 24-case GitHub dataset: `uv run harness eval --dataset github_v1` (add `--case <id>` to run one case, `--judge llama3.2:3b` for an advisory LLM judge). Each failed case gets a failure label and the turn that caused it, and results are saved for the dashboard.
+
+## Agents and benchmarks
+An agent is written `[runtime/]model[@prompt]`:
+- `qwen2.5:7b`: the harness's own loop with the default prompt
+- `langgraph/qwen2.5:7b`: the same tools, guards and recorder, with LangGraph driving the loop and LangChain talking to the model
+- `qwen2.5:7b@careful`: a stricter prompt (look values up instead of guessing; check every number against the tool results)
+
+`--agent` works with `run` and `eval`. To compare several agents on one dataset:
+```
+uv run harness bench --agent qwen2.5:7b --agent llama3.2:3b \
+  --agent langgraph/qwen2.5:7b --agent qwen2.5:7b@careful
+```
+This queues one job per case per agent in Postgres, works the queue with 2 workers, and prints the comparison. Add `--enqueue-only` to leave the jobs for the compose worker.
+
+## Results: github_v1, 24 cases
+| Agent | Passed | Avg turns | Avg tokens | Failures |
+|---|---|---|---|---|
+| `qwen2.5:7b@careful` | **19/24 (79%)** | 2.2 | 1586 | wrong_output 4, bad_args 1 |
+| `qwen2.5:7b` | 18/24 (75%) | 2.2 | 1471 | wrong_output 5, bad_args 1 |
+| `langgraph/qwen2.5:7b` | 17/24 (71%) | 2.2 | 1363 | wrong_output 5, bad_args 2 |
+| `llama3.2:3b` | 11/24 (46%) | 2.0 | 776 | wrong_output 6, bad_args 5, wrong_tool 2 |
+
+What the table says, and what it doesn't:
+- **Results repeat exactly at temperature 0.** A second run of `qwen2.5:7b@careful`, queued from the dashboard and run by the compose worker, matched the first case for case (19/24, same failures, same tokens). The differences between rows are real for these configs. With 24 cases, though, a 1-case gap says little about other tasks.
+- **Model size matters most:** the 3B model fails basic calls, for example sending the string `"null"` as a label and calling a tool for a question that needs none.
+- **The careful prompt fixed one counting mistake** (more-open-bugs) and cost 8% more tokens. It did *not* stop the agent guessing `close_issue(number=1)` before the search result arrived. The approval guard caught that, not the prompt.
+- **LangGraph vs the harness loop:** same model, same tools, one case apart. The LangChain client sent `label: None` where the harness's client sent `"bug"`.
+- **Avg seconds are left out** because 2 workers share one Ollama, so time per case includes waiting. The tables in the app show them for comparison within one benchmark only.
+
+## A failure, end to end
+1. The eval page shows 18/24 passed, with each failure labelled and pointing at a turn:
+   ![eval page](docs/img/eval.png)
+2. Clicking `trap-find-then-close` opens its run. Turn 1 is red: in a single reply the model searched for the docs issue *and* called `close_issue(number=1)`, guessing before the result (#106) came back. The approval panel shows the exact call it would let run, so a human can refuse it:
+   ![failed run](docs/img/failed-run.png)
+3. The benchmark compares agents on the same 24 cases:
+   ![benchmark](docs/img/benchmark.png)
 
 Plan: [docs/plan.html](docs/plan.html) · Architecture: [docs/architecture.html](docs/architecture.html)

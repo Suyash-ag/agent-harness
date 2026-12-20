@@ -13,7 +13,7 @@ export function RunsPage() {
       <h1>Runs</h1>
       <table>
         <thead>
-          <tr><th>Started</th><th>Status</th><th>Task</th><th>Model</th><th className="num">Tokens</th><th className="num">Time</th></tr>
+          <tr><th>Started</th><th>Status</th><th>Task</th><th>Agent</th><th className="num">Tokens</th><th className="num">Time</th></tr>
         </thead>
         <tbody>
           {data.map((r) => (
@@ -21,7 +21,7 @@ export function RunsPage() {
               <td className="nowrap">{when(r.started_at)}</td>
               <td><Status status={r.status} /></td>
               <td><a href={`#/runs/${r.id}`}>{r.task}</a></td>
-              <td>{r.model}</td>
+              <td>{r.agent}</td>
               <td className="num">{r.tokens}</td>
               <td className="num">{took(r.started_at, r.finished_at)}</td>
             </tr>

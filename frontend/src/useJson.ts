@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { getJson } from './api'
 
 // Loads a JSON endpoint when the path changes; returns the data, an error message, and a reload function.
@@ -19,5 +19,6 @@ export function useJson<T>(path: string) {
       current = false
     }
   }, [path, version])
-  return { data, error, reload: () => setVersion((v) => v + 1) }
+  const reload = useCallback(() => setVersion((v) => v + 1), [])
+  return { data, error, reload }
 }

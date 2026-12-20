@@ -2,7 +2,7 @@ export type RunSummary = {
   id: string
   task: string
   status: string
-  model: string
+  agent: string
   tokens: number
   started_at: string
   finished_at: string | null
@@ -43,8 +43,9 @@ export type RunDetail = RunSummary & {
 
 export type EvalSummary = {
   id: string
+  benchmark_id: string | null
   dataset: string
-  model: string
+  agent: string
   judge_model: string | null
   case_count: number
   passed: number | null
@@ -53,6 +54,29 @@ export type EvalSummary = {
 }
 
 export type EvalDetail = EvalSummary & { results: EvalResult[] }
+
+export type BenchmarkSummary = {
+  id: string
+  dataset: string
+  created_at: string
+  agents: number
+  jobs_done: number
+  jobs_total: number
+}
+
+export type VersionScore = {
+  eval_id: string
+  agent: string
+  cases: number
+  done: number
+  passed: number
+  avg_turns: number | null
+  avg_seconds: number | null
+  avg_tokens: number | null
+  labels: Record<string, number>
+}
+
+export type BenchmarkDetail = BenchmarkSummary & { rows: VersionScore[] }
 
 // GETs a JSON endpoint and throws with the server's message when the response isn't OK.
 export async function getJson<T>(path: string): Promise<T> {
@@ -65,4 +89,15 @@ export async function getJson<T>(path: string): Promise<T> {
 export async function approveRun(id: string): Promise<void> {
   const response = await fetch(`/api/runs/${id}/approve`, { method: 'POST' })
   if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`)
+}
+
+// Queues a dataset against several agents; a worker runs the jobs.
+export async function startBenchmark(dataset: string, agents: string[]): Promise<BenchmarkDetail> {
+  const response = await fetch('/api/benchmarks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dataset, agents }),
+  })
+  if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`)
+  return response.json() as Promise<BenchmarkDetail>
 }
