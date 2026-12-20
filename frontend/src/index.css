@@ -1,0 +1,41 @@
+:root {
+  font-family: system-ui, -apple-system, sans-serif;
+  color: #1f2328;
+  background: #f6f8fa;
+  font-size: 14px;
+}
+body { margin: 0; }
+header { display: flex; gap: 20px; align-items: center; padding: 12px 24px; background: #24292f; color: #fff; }
+header a { color: #c9d1d9; text-decoration: none; }
+header a.active { color: #fff; font-weight: 600; }
+main { padding: 16px 24px 48px; max-width: 1200px; }
+h1 { font-size: 20px; margin: 8px 0; }
+a { color: #0969da; }
+code { font-size: 12px; background: #eaeef2; padding: 1px 4px; border-radius: 4px; }
+.muted { color: #57606a; }
+.error { color: #cf222e; }
+table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #d0d7de; margin-top: 12px; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #eaeef2; vertical-align: top; }
+th { background: #f6f8fa; font-weight: 600; }
+.num { text-align: right; white-space: nowrap; }
+tr.link { cursor: pointer; }
+tr.link:hover { background: #f6f8fa; }
+tr.failed { background: #ffebe9; }
+tr.failed td:first-child { box-shadow: inset 3px 0 #cf222e; }
+tr.guard td { color: #9a6700; }
+td.what { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-word; }
+.tag { margin-left: 8px; padding: 0 6px; border-radius: 8px; background: #cf222e; color: #fff; font-size: 11px; }
+.pill { padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #eaeef2; }
+.pill.succeeded { background: #dafbe1; color: #1a7f37; }
+.pill.waiting_approval { background: #fff8c5; color: #9a6700; }
+.pill.failed, .pill.loop_detected, .pill.timeout, .pill.max_steps { background: #ffebe9; color: #cf222e; }
+.failure, .passed, .approve { padding: 10px 14px; border-radius: 6px; margin: 12px 0; }
+.failure { background: #ffebe9; border: 1px solid #ff8182; }
+.passed { background: #dafbe1; border: 1px solid #4ac26b; }
+.approve { background: #fff8c5; border: 1px solid #d4a72c; }
+button { padding: 4px 12px; border-radius: 6px; border: 1px solid #1a7f37; background: #1f883d; color: #fff; cursor: pointer; }
+.cards { display: flex; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
+.card { background: #fff; border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 16px; min-width: 110px; }
+.card b { display: block; font-size: 22px; }
+.card.bad b { color: #cf222e; }
+.nowrap { white-space: nowrap; }
